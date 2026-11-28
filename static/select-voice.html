@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eVoiceOver 목소리 선택</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7280; --line: #e3e6eb;
+    --accent: #2f5bea; --accent-text: #ffffff; --accent-soft: #e8eefc; --warn: #b42318;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171c; --panel: #1c2027; --text: #e6e8ec; --muted: #9aa1ad; --line: #2c323c;
+      --accent: #6f8ff5; --accent-text: #0d1117; --accent-soft: #243150; --warn: #f97066;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.6 system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
+  }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 18px; margin: 0; flex: 1; }
+  header a { color: var(--accent); text-decoration: none; }
+  main { max-width: 640px; margin: 0 auto; padding: 24px 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+  h2 { font-size: 20px; margin: 0 0 8px; }
+  h3 { font-size: 16px; margin: 20px 0 8px; }
+  p { margin: 8px 0; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .voices { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+  .voice {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer;
+  }
+  .voice.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .voice label { display: flex; align-items: center; gap: 6px; cursor: pointer; flex: 1; }
+  .voice small { color: var(--muted); }
+  .play {
+    min-width: 36px; min-height: 36px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--bg); color: var(--text); cursor: pointer; font-size: 14px;
+  }
+  .play:disabled { opacity: .5; cursor: default; }
+  .speed { display: flex; align-items: center; gap: 12px; }
+  .speed input { flex: 1; }
+  .speed output { min-width: 56px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .actions { display: flex; gap: 8px; margin-top: 24px; flex-wrap: wrap; }
+  button.main, .button {
+    min-height: 44px; padding: 0 18px; border: 0; border-radius: 10px; font: inherit; font-weight: 600;
+    background: var(--accent); color: var(--accent-text); cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  button.secondary { min-height: 44px; padding: 0 18px; border-radius: 10px; font: inherit; background: transparent; color: var(--text); border: 1px solid var(--line); cursor: pointer; }
+  .error { color: var(--warn); font-size: 14px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>eVoiceOver</h1>
+  <a href="/">← 채팅으로</a>
+</header>
+<main>
+  <section id="login" class="card" hidden>
+    <h2>로그인이 필요합니다</h2>
+    <p class="muted">목소리를 고르려면 먼저 로그인해 주세요.</p>
+    <div class="actions"><a class="button" href="/auth/google/login">Google 계정으로 로그인</a></div>
+  </section>
+
+  <section id="picker" class="card" hidden>
+    <h2>목소리 선택</h2>
+    <p class="muted">답변을 읽어 줄 목소리와 말하기 속도를 고릅니다. 설정은 계정에 저장되어 다른 기기에서 로그인해도 그대로 적용됩니다. 모든 목소리는 AI 음성입니다.</p>
+
+    <h3>목소리</h3>
+    <div id="voices" class="voices" role="radiogroup" aria-label="목소리"></div>
+
+    <h3>말하기 속도</h3>
+    <div class="speed">
+      <span class="muted">느리게</span>
+      <input id="speed" type="range" step="0.05">
+      <span class="muted">빠르게</span>
+      <output id="speed-out"></output>
+    </div>
+
+    <p id="error" class="error" hidden></p>
+    <div class="actions">
+      <button id="save" class="main" type="button">저장하고 채팅으로</button>
+      <button id="reset" class="secondary" type="button">기본값으로</button>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const SAMPLE = "안녕하세요. 이 목소리로 답변을 읽어 드릴게요. 오늘 서울은 맑고, 낮 기온은 15도입니다.";
+let selected = 0;
+let player = null;
+const cache = new Map();   // "voice:speed" → object URL
+
+function showError(text) {
+  $("error").textContent = text;
+  $("error").hidden = !text;
+}
+
+function speedValue() { return Number($("speed").value); }
+
+function renderSpeed() { $("speed-out").textContent = speedValue().toFixed(2) + "배"; }
+
+function select(i) {
+  selected = i;
+  for (const el of document.querySelectorAll(".voice")) {
+    const on = Number(el.dataset.voice) === i;
+    el.classList.toggle("selected", on);
+    el.querySelector("input").checked = on;
+  }
+}
+
+async function preview(i, button) {
+  showError("");
+  if (player) player.pause();
+  const key = i + ":" + speedValue();
+  let url = cache.get(key);
+  if (!url) {
+    button.disabled = true;
+    button.textContent = "…";
+    try {
+      const r = await fetch("/tts", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: SAMPLE, voice: i, speed: speedValue() }),
+      });
+      if (!r.ok) throw new Error(r.status);
+      url = URL.createObjectURL(await r.blob());
+      cache.set(key, url);
+    } catch (_) {
+      showError("미리 듣기 음성을 만들지 못했습니다. 잠시 뒤 다시 시도해 주세요.");
+      return;
+    } finally {
+      button.disabled = false;
+      button.textContent = "▶";
+    }
+  }
+  player = new Audio(url);
+  player.play();
+}
+
+async function save(body) {
+  showError("");
+  const r = await fetch("/settings", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) { showError("저장하지 못했습니다: " + (await r.text())); return; }
+  location.href = "/";
+}
+
+async function start() {
+  const r = await fetch("/settings", { cache: "no-store" });
+  if (r.status === 401) { $("login").hidden = false; return; }
+  if (!r.ok) { showError("설정을 불러오지 못했습니다."); $("picker").hidden = false; return; }
+  const s = await r.json();
+
+  const box = $("voices");
+  for (let i = 0; i < s.voices; i++) {
+    const row = document.createElement("div");
+    row.className = "voice";
+    row.dataset.voice = i;
+    const label = document.createElement("label");
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "voice";
+    radio.addEventListener("change", () => select(i));
+    const name = document.createElement("span");
+    name.textContent = "목소리 " + i;
+    label.append(radio, name);
+    if (i === s.defaults.voice) {
+      const d = document.createElement("small");
+      d.textContent = "기본";
+      label.append(d);
+    }
+    const play = document.createElement("button");
+    play.type = "button";
+    play.className = "play";
+    play.textContent = "▶";
+    play.title = "미리 듣기";
+    play.setAttribute("aria-label", "목소리 " + i + " 미리 듣기");
+    play.addEventListener("click", (e) => { e.stopPropagation(); select(i); preview(i, play); });
+    row.addEventListener("click", () => select(i));
+    row.append(label, play);
+    box.append(row);
+  }
+  select(s.effective.voice);
+
+  const range = $("speed");
+  range.min = s.speed_min;
+  range.max = s.speed_max;
+  range.value = s.effective.speed;
+  range.addEventListener("input", renderSpeed);
+  renderSpeed();
+
+  $("save").addEventListener("click", () => save({ voice: selected, speed: speedValue() }));
+  $("reset").addEventListener("click", () => save({ voice: null, speed: null }));
+  $("picker").hidden = false;
+}
+
+start();
+</script>
+</body>
+</html>

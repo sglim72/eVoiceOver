@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eVoiceOver 모델 선택</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7280; --line: #e3e6eb;
+    --accent: #2f5bea; --accent-text: #ffffff; --warn: #b42318; --notice: #fff8e6; --notice-line: #f3d48a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171c; --panel: #1c2027; --text: #e6e8ec; --muted: #9aa1ad; --line: #2c323c;
+      --accent: #6f8ff5; --accent-text: #0d1117; --warn: #f97066; --notice: #2b2616; --notice-line: #5c4a1c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.6 system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
+  }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 18px; margin: 0; flex: 1; }
+  header a { color: var(--accent); text-decoration: none; }
+  main { max-width: 560px; margin: 0 auto; padding: 24px 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+  h2 { font-size: 20px; margin: 0 0 8px; }
+  p { margin: 8px 0; }
+  .muted { color: var(--muted); font-size: 14px; }
+  label { display: block; font-weight: 600; margin: 16px 0 6px; }
+  select {
+    width: 100%; min-height: 44px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--bg); color: var(--text); font: inherit;
+  }
+  .actions { display: flex; gap: 8px; margin-top: 20px; flex-wrap: wrap; }
+  button, .button {
+    min-height: 44px; padding: 0 18px; border: 0; border-radius: 10px; font: inherit; font-weight: 600;
+    background: var(--accent); color: var(--accent-text); cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .secondary { background: transparent; color: var(--text); border: 1px solid var(--line); font-weight: 500; }
+  .warn {
+    margin-top: 16px; padding: 10px 12px; font-size: 14px;
+    background: var(--notice); border: 1px solid var(--notice-line); border-radius: 10px;
+  }
+  .error { color: var(--warn); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>eVoiceOver</h1>
+  <a href="/">← 채팅으로</a>
+</header>
+<main>
+  <section id="login" class="card" hidden>
+    <h2>로그인이 필요합니다</h2>
+    <p class="muted">모델을 고르려면 먼저 로그인해 주세요.</p>
+    <div class="actions"><a class="button" href="/auth/google/login">Google 계정으로 로그인</a></div>
+  </section>
+
+  <section id="picker" class="card" hidden>
+    <h2>모델 선택</h2>
+    <p class="muted">답변을 만드는 AI 모델을 고릅니다. 목록은 이 서버의 Ollama에 지금 설치된 모델입니다. 고른 모델은 계정에 저장되어 다른 기기에서 로그인해도 그대로 적용됩니다.</p>
+
+    <label for="model">모델</label>
+    <select id="model"></select>
+    <p id="current" class="muted"></p>
+    <p id="unavailable" class="error" hidden>Ollama에서 모델 목록을 가져오지 못해 기본 모델만 표시합니다.</p>
+
+    <div id="warn" class="warn" hidden>
+      기본보다 큰 모델은 답변이 느립니다. GPU에는 한 번에 한 모델만 올라가므로, 모델을 바꾼 직후 첫 답변은
+      모델을 올리느라 수십 초 걸릴 수 있고, 다른 사용자의 응답도 함께 느려질 수 있습니다.
+      임베딩 전용 모델 등 대화용이 아닌 모델은 고르면 오류가 납니다.
+    </div>
+
+    <div class="actions">
+      <button id="save" type="button">저장하고 채팅으로</button>
+      <button id="reset" type="button" class="secondary">기본 모델로</button>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let defaultModel = "";
+
+async function save(model) {
+  const r = await fetch("/settings", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model }),
+  });
+  if (!r.ok) { $("current").textContent = "저장하지 못했습니다: " + (await r.text()); return; }
+  location.href = "/";
+}
+
+function updateWarn() {
+  $("warn").hidden = $("model").value === defaultModel;
+}
+
+async function start() {
+  // 이전 버전이 브라우저에 저장하던 값은 지운다 (지금은 계정 설정으로 서버에 저장).
+  try { localStorage.removeItem("evo.model"); } catch (_) {}
+  // 화면에 들어올 때마다 서버에 물어 Ollama 설치 목록(ollama list)으로 채운다.
+  const [r, rs] = await Promise.all([
+    fetch("/models", { cache: "no-store" }),
+    fetch("/settings", { cache: "no-store" }),
+  ]);
+  if (r.status === 401) { $("login").hidden = false; return; }
+  if (!r.ok) { $("picker").hidden = false; $("current").textContent = "모델 목록을 불러오지 못했습니다."; return; }
+  const data = await r.json();
+  defaultModel = data.default;
+
+  const sel = $("model");
+  sel.replaceChildren();
+  for (const m of data.models) {
+    const opt = document.createElement("option");
+    opt.value = m.name;
+    opt.textContent = m.name + (m.name === data.default ? " (기본)" : "") + (m.installed ? "" : " (미설치)");
+    opt.disabled = !m.installed;
+    sel.append(opt);
+  }
+  const s = rs.ok ? (await rs.json()).model : null;
+  const usable = (name) => data.models.some((m) => m.name === name && m.installed);
+  sel.value = s && usable(s) ? s : data.default;
+  $("current").textContent = "현재 사용 중: " + sel.value + (sel.value === data.default ? " (기본)" : "");
+  $("unavailable").hidden = data.available !== false;
+  $("picker").hidden = false;
+  updateWarn();
+}
+
+$("model").addEventListener("change", updateWarn);
+$("save").addEventListener("click", () => save($("model").value));
+$("reset").addEventListener("click", () => save(null));
+
+start();
+</script>
+</body>
+</html>

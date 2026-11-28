@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eVoiceOver</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7280; --line: #e3e6eb;
+    --accent: #2f5bea; --accent-text: #ffffff; --user: #e8eefc; --bot: #ffffff; --warn: #b42318;
+    --notice: #fff8e6; --notice-line: #f3d48a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171c; --panel: #1c2027; --text: #e6e8ec; --muted: #9aa1ad; --line: #2c323c;
+      --accent: #6f8ff5; --accent-text: #0d1117; --user: #243150; --bot: #1c2027; --warn: #f97066;
+      --notice: #2b2616; --notice-line: #5c4a1c;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 16px/1.6 system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 18px; margin: 0; flex: 1; }
+  .notice {
+    margin: 0; padding: 8px 16px; font-size: 13px; color: var(--text);
+    background: var(--notice); border-bottom: 1px solid var(--notice-line);
+  }
+  .notice strong { font-weight: 700; }
+  main { flex: 1; overflow-y: auto; padding: 16px; }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  #login { text-align: center; padding: 48px 16px; }
+  #login p { color: var(--muted); }
+  .msg { margin: 10px 0; display: flex; }
+  .msg .bubble {
+    max-width: 85%; padding: 10px 14px; border-radius: 14px; white-space: pre-wrap; word-break: break-word;
+    border: 1px solid var(--line);
+  }
+  .msg.user { justify-content: flex-end; }
+  .msg.user .bubble { background: var(--user); border-color: transparent; }
+  .msg.assistant .bubble { background: var(--bot); }
+  .meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .meta.error { color: var(--warn); }
+  .divider { text-align: center; font-size: 12px; color: var(--muted); margin: 16px 0; }
+  footer { background: var(--panel); border-top: 1px solid var(--line); padding: 10px 16px; }
+  form { display: flex; gap: 8px; align-items: flex-end; }
+  textarea {
+    flex: 1; resize: none; min-height: 44px; max-height: 160px; padding: 10px 12px;
+    border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); font: inherit;
+  }
+  button, .button {
+    min-height: 44px; padding: 0 16px; border: 0; border-radius: 10px; font: inherit; font-weight: 600;
+    background: var(--accent); color: var(--accent-text); cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  button.secondary { background: transparent; color: var(--muted); border: 1px solid var(--line); min-height: 36px; font-weight: 500; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 12px; align-items: center; font-size: 13px; color: var(--muted); margin-top: 6px; flex-wrap: wrap; }
+  .row label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+  .row a { color: var(--accent); }
+  #status { margin-left: auto; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>eVoiceOver</h1>
+  <button id="logout" class="secondary" hidden>로그아웃</button>
+</header>
+<p class="notice">
+  🔊 이 서비스의 답변 음성은 <strong>AI 음성</strong>(인공지능이 만든 음성)입니다.
+  대화 내용은 이어서 대화할 수 있도록 서버에 저장됩니다.
+</p>
+
+<main id="scroll">
+  <div class="wrap">
+    <section id="login" hidden>
+      <h2>로그인이 필요합니다</h2>
+      <p>Google 계정으로 로그인하면 이전 대화를 이어서 할 수 있습니다.</p>
+      <a class="button" href="/auth/google/login">Google 계정으로 로그인</a>
+    </section>
+    <section id="chat" hidden aria-live="polite"></section>
+  </div>
+</main>
+
+<footer id="composer" hidden>
+  <div class="wrap">
+    <form id="form">
+      <textarea id="input" rows="1" maxlength="2000" placeholder="메시지를 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+      <button id="send" type="submit">전송</button>
+    </form>
+    <div class="row">
+      <span>모델 <strong id="model-name">…</strong> · <a href="/select-model">변경</a></span>
+      <span>목소리 <strong id="voice-name">…</strong> · <a href="/select-voice">변경</a></span>
+      <label><input id="voice" type="checkbox" checked> 음성 재생</label>
+      <span id="status">연결 중…</span>
+    </div>
+  </div>
+</footer>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const chatEl = $("chat"), input = $("input"), sendBtn = $("send"), statusEl = $("status");
+
+let ws = null;
+let reconnectDelay = 1000;
+let current = null;          // 진행 중인 응답 { bubble, meta, sentAt, firstAudioAt, cancelled }
+let audioCtx = null;
+let nextPlayTime = 0;
+let playing = [];            // 재생 예약된 AudioBufferSourceNode
+
+// ---------- 화면 ----------
+
+function addMessage(role, text) {
+  const row = document.createElement("div");
+  row.className = "msg " + role;
+  const box = document.createElement("div");
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  bubble.textContent = text;            // 내용은 항상 textContent로 넣는다 (HTML 해석 안 함)
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  box.append(bubble, meta);
+  row.append(box);
+  chatEl.append(row);
+  scrollDown();
+  return { bubble, meta };
+}
+
+function addDivider(text) {
+  const d = document.createElement("div");
+  d.className = "divider";
+  d.textContent = text;
+  chatEl.append(d);
+}
+
+function scrollDown() {
+  const s = $("scroll");
+  s.scrollTop = s.scrollHeight;
+}
+
+function setBusy(busy) {
+  sendBtn.textContent = busy ? "중지" : "전송";
+  sendBtn.type = busy ? "button" : "submit";
+  updateSendEnabled();
+}
+
+function updateSendEnabled() {
+  const open = ws && ws.readyState === WebSocket.OPEN;
+  sendBtn.disabled = !open;
+}
+
+function setStatus(text) { statusEl.textContent = text; }
+
+// ---------- 음성 재생 (Web Audio, 문장 사이 끊김 없이 이어 붙임) ----------
+
+function ensureAudio() {
+  // 브라우저는 사용자 동작(클릭·키 입력) 안에서만 오디오 시작을 허용한다.
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === "suspended") audioCtx.resume();
+}
+
+function playPcm(buf) {
+  // 프레임: [seq u32 LE][sample_rate u32 LE][16-bit PCM LE 모노]
+  const view = new DataView(buf);
+  const sampleRate = view.getUint32(4, true);
+  const pcm = new Int16Array(buf, 8, (buf.byteLength - 8) / 2);
+  if (!audioCtx || !$("voice").checked || pcm.length === 0) return;
+  const audio = audioCtx.createBuffer(1, pcm.length, sampleRate);
+  const ch = audio.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  const src = audioCtx.createBufferSource();
+  src.buffer = audio;
+  src.connect(audioCtx.destination);
+  const start = Math.max(audioCtx.currentTime + 0.03, nextPlayTime);
+  src.start(start);
+  nextPlayTime = start + audio.duration;
+  playing.push(src);
+  src.onended = () => { playing = playing.filter((s) => s !== src); };
+}
+
+function stopAudio() {
+  for (const s of playing) { try { s.stop(); } catch (_) {} }
+  playing = [];
+  nextPlayTime = 0;
+}
+
+// ---------- WebSocket ----------
+
+function connect() {
+  const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
+  ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  setStatus("연결 중…");
+  updateSendEnabled();
+
+  ws.onopen = () => {
+    reconnectDelay = 1000;
+    setStatus("연결됨");
+    updateSendEnabled();
+  };
+
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      if (current && !current.cancelled) {
+        if (current.firstAudioAt === null) {
+          current.firstAudioAt = performance.now();
+          current.meta.textContent = "첫 음성 " + ((current.firstAudioAt - current.sentAt) / 1000).toFixed(1) + "초";
+        }
+        playPcm(ev.data);
+      }
+      return;
+    }
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (_) { return; }
+    handleServerMessage(msg);
+  };
+
+  ws.onclose = async () => {
+    updateSendEnabled();
+    if (current) {
+      finishCurrent("연결이 끊겨 응답이 중단되었습니다. 이 답변은 저장되지 않았습니다.", true);
+    }
+    // 로그인 세션이 끝났으면 로그인 화면으로, 아니면 다시 연결한다.
+    if (!(await loggedIn())) { showLogin(); return; }
+    setStatus("연결 끊김, " + Math.round(reconnectDelay / 1000) + "초 뒤 다시 연결");
+    setTimeout(connect, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+  };
+}
+
+function handleServerMessage(msg) {
+  if (!current && msg.type !== "error") return;
+  switch (msg.type) {
+    case "delta":
+      if (current.cancelled) return;
+      current.bubble.textContent += msg.text;
+      scrollDown();
+      break;
+    case "audio":
+      break; // 메타데이터. 음성은 바로 뒤 바이너리 프레임으로 온다.
+    case "audio_error":
+      console.warn("문장 음성 생성 실패", msg.seq, msg.message);
+      break;
+    case "done":
+      if (msg.model) {
+        const m = current.meta;
+        m.textContent = msg.model + (m.textContent ? " · " + m.textContent : "");
+      }
+      finishCurrent(null, false);
+      break;
+    case "cancelled":
+      finishCurrent("중단됨 (저장되지 않음)", false);
+      break;
+    case "error": {
+      const text = msg.code === "busy"
+        ? "다른 창에서 응답이 진행 중입니다. 끝난 뒤 다시 보내 주세요."
+        : msg.code === "bad_request" ? "요청을 처리할 수 없습니다. 메시지 길이(1~2000자)와 모델을 확인해 주세요."
+        : "오류가 발생했습니다. 잠시 뒤 다시 시도해 주세요.";
+      if (current) finishCurrent(text, true);
+      else addMessage("assistant", "").meta.textContent = text;
+      break;
+    }
+  }
+}
+
+function finishCurrent(note, isError) {
+  if (!current) return;
+  if (note) {
+    const prefix = current.meta.textContent ? current.meta.textContent + " · " : "";
+    current.meta.textContent = prefix + note;
+    if (isError) current.meta.classList.add("error");
+  }
+  if (!current.bubble.textContent) current.bubble.textContent = "…";
+  current = null;
+  setBusy(false);
+  input.focus();
+}
+
+// ---------- 입력 ----------
+
+function send() {
+  const text = input.value.trim();
+  if (!text || current || !ws || ws.readyState !== WebSocket.OPEN) return;
+  ensureAudio();
+  stopAudio();
+  addMessage("user", text);
+  const { bubble, meta } = addMessage("assistant", "");
+  current = { bubble, meta, sentAt: performance.now(), firstAudioAt: null, cancelled: false };
+  // 모델·목소리는 서버가 계정 설정에서 읽는다.
+  ws.send(JSON.stringify({ type: "chat", message: text }));
+  input.value = "";
+  autosize();
+  setBusy(true);
+}
+
+function cancel() {
+  if (!current || !ws) return;
+  current.cancelled = true;
+  stopAudio();
+  ws.send(JSON.stringify({ type: "cancel" }));
+}
+
+function autosize() {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 160) + "px";
+}
+
+$("form").addEventListener("submit", (e) => { e.preventDefault(); send(); });
+sendBtn.addEventListener("click", () => { if (current) cancel(); });
+input.addEventListener("input", autosize);
+input.addEventListener("keydown", (e) => {
+  // 한글 조합 중 Enter는 글자 확정이므로 전송하지 않는다.
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    send();
+  }
+});
+$("voice").addEventListener("change", (e) => { if (!e.target.checked) stopAudio(); else ensureAudio(); });
+$("logout").addEventListener("click", async () => {
+  await fetch("/auth/logout", { method: "POST" });
+  if (ws) { ws.onclose = null; ws.close(); }
+  location.reload();
+});
+
+// ---------- 시작 ----------
+
+async function loggedIn() {
+  try {
+    const r = await fetch("/me", { cache: "no-store" });
+    return r.ok;
+  } catch (_) { return false; }
+}
+
+// ---------- 계정 설정 표시 (모델·목소리 선택은 /select-model, /select-voice 화면에서) ----------
+
+async function loadSettings() {
+  try { localStorage.removeItem("evo.model"); } catch (_) {}   // 이전 버전이 쓰던 값
+  try {
+    const r = await fetch("/settings", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    const s = await r.json();
+    const e = s.effective;
+    $("model-name").textContent = e.model + (e.model === s.defaults.model ? " (기본)" : "");
+    $("voice-name").textContent = e.voice + "번 · " + Number(e.speed).toFixed(2) + "배";
+  } catch (_) {
+    $("model-name").textContent = "?";
+    $("voice-name").textContent = "?";
+  }
+}
+
+function showLogin() {
+  $("login").hidden = false;
+  $("chat").hidden = true;
+  $("composer").hidden = true;
+  $("logout").hidden = true;
+}
+
+async function restore() {
+  const r = await fetch("/conversation", { cache: "no-store" });
+  if (!r.ok) return;
+  const { messages } = await r.json();
+  for (const m of messages) addMessage(m.role === "user" ? "user" : "assistant", m.content);
+  if (messages.length) addDivider("이전 대화");
+}
+
+async function start() {
+  if (!(await loggedIn())) { showLogin(); return; }
+  $("chat").hidden = false;
+  $("composer").hidden = false;
+  $("logout").hidden = false;
+  await Promise.all([restore(), loadSettings()]);
+  connect();
+  input.focus();
+}
+
+start();
+</script>
+</body>
+</html>

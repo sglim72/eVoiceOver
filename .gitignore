@@ -1,0 +1,30 @@
+# Rust 빌드 결과 (target/live 등 로컬 시험 파일 포함)
+/target
+
+# 내려받는 모델 (scripts/download-models.sh로 다시 받는다)
+/models
+
+# 운영 DB: 사용자·대화 내용이 들어 있으므로 절대 올리지 않는다
+/data
+*.db
+*.db-wal
+*.db-shm
+
+# 비밀 정보 (Google OAuth 등은 ~/.config/evoiceover/google.env, 저장소 밖에 둔다)
+.env*
+*.env
+
+# PoC (Python): 가상환경, 내려받은 모델, 생성된 음성·측정 결과
+poc/tts/.venv-*/
+poc/tts/models/
+poc/tts/out/
+poc/llm/out/
+__pycache__/
+*.pyc
+
+# 편집기·OS·개인 설정
+.claude/settings.local.json
+.vscode/
+.idea/
+*.swp
+.DS_Store
