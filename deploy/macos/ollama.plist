@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Ollama (launchd LaunchDaemon). deploy/macos/install.sh가 __USER__, __HOME__, __OLLAMA__을 바꿔
+     /Library/LaunchDaemons/local.evoiceover.ollama.plist로 설치한다.
+     Linux의 /etc/systemd/system/ollama.service.d/ 설정과 같은 값을 쓴다. 모델은 ~/.ollama/models에 저장된다.
+     Ollama.app(메뉴 막대 앱)과 함께 쓰면 11434 포트가 겹치므로 앱은 끄고 로그인 항목에서 뺀다. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.evoiceover.ollama</string>
+	<key>UserName</key>
+	<string>__USER__</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__OLLAMA__</string>
+		<string>serve</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>__HOME__</string>
+		<key>OLLAMA_HOST</key>
+		<string>127.0.0.1:11434</string>
+		<key>OLLAMA_NUM_PARALLEL</key>
+		<string>5</string>
+		<key>OLLAMA_FLASH_ATTENTION</key>
+		<string>1</string>
+		<key>OLLAMA_KV_CACHE_TYPE</key>
+		<string>q8_0</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>4096</integer>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>__HOME__/Library/Logs/evoiceover/ollama.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Logs/evoiceover/ollama.log</string>
+</dict>
+</plist>

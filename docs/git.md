@@ -55,7 +55,7 @@ eaiwebsearch-client = { path = "../eAIWebSearch/clients/rust/eaiwebsearch-client
 | `src/`, `tests/`, `examples/` | 소스, 통합 테스트, `/ws` 명령줄 Client |
 | `migrations/` | DB 스키마 (0001~0004) |
 | `static/` | 화면 (채팅, 목소리 선택, 사용 신청, 관리) |
-| `deploy/` | Caddyfile, systemd 서비스, 운영 설정 예시, 설치 스크립트 ([deploy.md](deploy.md)) |
+| `deploy/` | Caddyfile, systemd 서비스, 운영 설정 예시, 설치 스크립트, macOS용(`deploy/macos/`), 이전용 내보내기 스크립트 ([deploy.md](deploy.md)) |
 | `docs/`, `CLAUDE.md`, `README.md` | 문서 |
 | `scripts/`, `poc/**/*.py`, `poc/**/*.sh` | 모델 다운로드, 측정·PoC 스크립트 |
 | `.claude/settings.json`, `.claude/hooks/db-guard.py` | DB 보호 훅 (6장) |
@@ -70,7 +70,7 @@ eaiwebsearch-client = { path = "../eAIWebSearch/clients/rust/eaiwebsearch-client
 git diff --cached --name-only -z | xargs -0 grep -nE \
   "GOCSPX-|evo_session=[0-9a-f]{20}|BEGIN [A-Z ]*PRIVATE KEY|(TOKEN|SECRET|KEY)=[A-Za-z0-9%+/=_-]{20,}" 2>/dev/null
 # 올리면 안 되는 파일
-git diff --cached --name-only | grep -E "\.db|\.env$|^data/|^models/|\.token$|\.pem$|\.crt$|/out/"
+git diff --cached --name-only | grep -E "\.db|\.env$|^data/|^models/|\.token$|\.pem$|\.crt$|/out/|evoiceover-migration"
 # 실제 이메일 주소 (예시용 example.com과 테스트용 가짜 주소는 괜찮다)
 git diff --cached --name-only -z | xargs -0 grep -noE "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}" 2>/dev/null | grep -v "example\.\|noreply@"
 ```

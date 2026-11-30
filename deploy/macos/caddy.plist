@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Caddy HTTPS 리버스 프록시 (launchd LaunchDaemon). deploy/macos/install.sh가 __USER__, __HOME__, __CADDY__,
+     __CADDYFILE__을 바꿔 /Library/LaunchDaemons/local.evoiceover.caddy.plist로 설치한다.
+     macOS 10.14 이후로는 일반 계정도 80·443을 열 수 있어 root로 돌리지 않는다.
+     인증서는 ~/Library/Application Support/Caddy에 저장된다. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.evoiceover.caddy</string>
+	<key>UserName</key>
+	<string>__USER__</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__CADDY__</string>
+		<string>run</string>
+		<string>--config</string>
+		<string>__CADDYFILE__</string>
+		<string>--adapter</string>
+		<string>caddyfile</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>__HOME__</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>8192</integer>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>__HOME__/Library/Logs/evoiceover/caddy.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Logs/evoiceover/caddy.log</string>
+</dict>
+</plist>

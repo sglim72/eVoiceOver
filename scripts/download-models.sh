@@ -11,7 +11,11 @@ mkdir -p models
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 echo "다운로드: $URL"
 curl -fL --progress-bar -o "$TMP/model.tar.bz2" "$URL"
-# bzip2 명령이 없는 환경도 있어 Python tarfile로 해제한다.
-python3 -c "import sys,tarfile; tarfile.open(sys.argv[1],'r:bz2').extractall(sys.argv[2], filter='data')" "$TMP/model.tar.bz2" "$TMP"
+# bzip2 명령이 없는 Linux도 있어 Python tarfile(filter='data', 3.12+)을 먼저 쓴다.
+# macOS 기본 Python(3.9)처럼 filter를 모르면 tar로 푼다 (macOS tar는 bz2를 직접 푼다).
+if ! python3 -c "import sys,tarfile; tarfile.open(sys.argv[1],'r:bz2').extractall(sys.argv[2], filter='data')" \
+    "$TMP/model.tar.bz2" "$TMP" 2>/dev/null; then
+  tar -xjf "$TMP/model.tar.bz2" -C "$TMP"
+fi
 mv "$TMP/$NAME" "$DEST"
 echo "완료: $DEST"; ls -la "$DEST"

@@ -5,6 +5,8 @@ eVoiceOver를 서버 PC에 설치해 외부(HTTPS)로 서비스하고 운영하�
 
 ## 1. 운영 환경
 
+1~4장은 지금까지 운영한 Linux(Ubuntu) 서버 기준이다. macOS로 옮기는 절차와 달라지는 점은 5장에 있다.
+
 ### 하드웨어·OS
 
 | 항목 | 값 |
@@ -209,7 +211,79 @@ journalctl -u evoiceover -n 30                    # 아래 "시작 로그" 확�
 | 로그인 후 WebSocket 403 | 브라우저 주소가 `EVO_PUBLIC_URL`과 다름 (예: IP로 접속) |
 | 날씨 답이 "확인할 수 없다" | 로그 `날씨 조회 실패 error=…`. 키 미등록·만료 확인 |
 
-## 5. 남은 운영 과제
+## 5. macOS 서버로 옮기기 (2026-11-30)
+
+기존 Linux 서버의 DB(사용자·세션·대화·신청·관리 설정)와 운영 설정을 그대로 가져가 macOS에서 같은 서비스를 띄운다. 스크립트 두 개로 끝난다.
+
+| 스크립트 | 실행 위치 | 하는 일 |
+|---|---|---|
+| `deploy/export-for-migration.sh [--final]` | 옛 서버 (Linux) | 서비스를 잠깐 멈추고 DB(`-wal`·`-shm` 포함)와 `~/.config/evoiceover/` 전체를 `~/evoiceover-migration-<시각>.tar.gz`(600)로 묶는다. 복사본의 무결성 검사 결과와 테이블별 개수를 출력한다. `--final`이면 옛 서버의 서비스를 끈 채로 두고 자동 시작도 해제한다 |
+| `deploy/macos/install.sh <도메인> [--import <묶음>]` | 새 서버 (macOS) | Homebrew로 Caddy·Ollama·Rust를 설치하고, 묶음을 가져오고, 모델을 받고, 빌드한 뒤 launchd 서비스 3개를 띄운다. 방화벽과 잠자기도 설정한다 |
+
+### 순서
+
+1. **새 맥 준비**
+   - Xcode Command Line Tools를 설치한다 (`xcode-select --install`). Homebrew도 설치한다 (https://brew.sh).
+   - Ollama.app(메뉴 막대 앱)이 깔려 있으면 종료하고 로그인 항목에서 뺀다. 11434 포트가 겹치기 때문이다. 받아 둔 모델(`~/.ollama`)은 그대로 쓴다.
+   - 두 저장소를 나란히 받는다.
+     ```bash
+     mkdir -p ~/workspace && cd ~/workspace
+     git clone <eVoiceOver 저장소> eVoiceOver && git clone <eAIWebSearch 저장소> eAIWebSearch
+     ```
+2. **연습 이전 (선택, 권장)**
+   - 옛 서버에서 `deploy/export-for-migration.sh`를 실행한다. 서비스는 몇 초 멈췄다가 다시 켜진다.
+   - 묶음을 맥으로 `scp`하고 아래 3번을 한다. 공유기를 바꾸기 전이므로 외부에서는 여전히 옛 서버로 접속된다.
+   - 맥에서 `curl localhost:8080/health`와 로그를 확인한다.
+   - 맥에서 `create-session`으로 만든 쿠키로 `curl …/chat/voice`를 보내 음성이 나오는지 본다 (CLAUDE.md 명령).
+   - 연습이 끝나면 맥의 서비스를 멈추고, 연습 때 가져온 DB를 지운 뒤 4번으로 간다.
+     ```bash
+     sudo launchctl bootout system/local.evoiceover.server
+     # 그 다음 data/ 안의 DB 파일들(evoiceover.db와 -wal, -shm)을 휴지통으로 옮긴다
+     ```
+3. **맥에서 설치·가져오기**
+   ```bash
+   cd ~/workspace/eVoiceOver
+   deploy/macos/install.sh <도메인> --import ~/evoiceover-migration-<시각>.tar.gz
+   ```
+   - 출력되는 테이블별 개수(users, messages 등)가 옛 서버에서 export할 때 찍힌 값과 같은지 본다.
+   - `evoiceover.env`의 `/home/<계정>/` 경로(검색기 토큰·CA)는 맥의 홈 경로로 자동으로 바뀐다.
+   - DB의 관리자 설정에 있는 답변 모델(지금은 `gemma4:26b`)과 기본 모델 `gemma4:e4b`를 Ollama로 받는다. 처음이면 수십 GB를 받는다.
+4. **실제 이전**
+   - 옛 서버: `deploy/export-for-migration.sh --final`을 실행한다. 이 시점부터 옛 서버의 서비스는 멈춘다.
+   - 맥: 묶음을 받아 3번을 한다.
+   - 공유기: 맥에 고정 내부 IP를 주고, 80·443 포트포워딩을 맥으로 바꾼다. 공인 IP가 그대로면 DNS는 바꿀 필요가 없다.
+   - 웹 검색기 서버: `EAIWS_ALLOWED_CLIENTS`에 맥의 내부 IP를 추가한다. 설치 스크립트가 마지막에 그 IP를 출력한다.
+   - Caddy가 인증서를 새로 받는다(1분 안팎). 그 뒤 `curl -sI https://<도메인>/health`를 확인하고, 외부 회선으로 로그인과 음성을 확인한다.
+   - Google OAuth는 도메인이 같으므로 바꿀 것이 없다. 세션도 DB에 있어서 사용자는 다시 로그인하지 않아도 된다.
+   - 옛 서버의 Caddy를 끄고(`sudo systemctl disable --now caddy`), 양쪽의 묶음 파일을 지운다.
+
+### macOS에서 달라지는 점
+
+| 항목 | Linux | macOS |
+|---|---|---|
+| 서비스 | systemd (`evoiceover`, `caddy`, `ollama`) | launchd LaunchDaemon `local.evoiceover.server`, `…caddy`, `…ollama` (`/Library/LaunchDaemons`, 부팅하면 로그인 없이 서비스 계정으로 실행) |
+| 설정 파일 읽기 | `EnvironmentFile=` | `deploy/macos/run.sh`가 `evoiceover.env`, `google.env`를 읽어 환경 변수로 넘긴다 (셸로 해석하지 않음) |
+| 재시작 | `sudo systemctl restart evoiceover` | `sudo launchctl kickstart -k system/local.evoiceover.server` |
+| 중지·해제 | `systemctl disable --now` | `sudo launchctl bootout system/local.evoiceover.server` (다시 켜기: `sudo launchctl bootstrap system /Library/LaunchDaemons/local.evoiceover.server.plist`) |
+| 로그 | `journalctl -u evoiceover` | `~/Library/Logs/evoiceover/server.log` (`caddy.log`, `ollama.log`). 자동으로 지우지 않으므로 가끔 정리한다 |
+| Caddyfile | `/etc/caddy/Caddyfile` | `$(brew --prefix)/etc/Caddyfile`. 인증서는 `~/Library/Application Support/Caddy` |
+| Ollama 설정 | `ollama.service.d/` drop-in | `deploy/macos/ollama.plist`의 환경 변수 (병렬 5, flash attention, q8_0 KV 캐시) |
+| GPU | AMD ROCm, `HSA_OVERRIDE_GFX_VERSION`, GPU 대기 drop-in | Apple Silicon은 Metal을 자동으로 쓴다. GPU 관련 설정이 필요 없다 |
+| 방화벽 | ufw 80·443 | 앱 방화벽이 켜져 있으면 Caddy만 수신을 허용한다. 8080·11434는 127.0.0.1 전용 |
+| 서비스 격리 | `ProtectSystem=strict` 등 | 해당 기능 없음. 일반 계정으로 실행하는 것으로 대신한다 |
+| 절전 | 해당 없음 | `pmset`으로 잠자기를 끄고, 정전 후 자동 켜기를 설정한다 |
+| DB 검사 | `python3`의 sqlite3 모듈 | 기본 설치된 `/usr/bin/sqlite3` |
+
+### 주의
+
+- **FileVault**: 켜져 있으면 재부팅 뒤 누군가 로그인해야 디스크가 풀리고 서비스가 시작된다. 원격 재부팅은 `sudo fdesetup authrestart`로 한다.
+- **아직 실제 맥에서 돌려 보지 않았다.** 스크립트 문법 검사, plist 형식 검사, 설정 파일 읽기 시험까지만 했다. 처음 실행할 때는 출력을 보면서 진행한다.
+  - Ollama를 LaunchDaemon으로 띄웠을 때 `ollama ps`가 `100% GPU`가 아니면(Metal을 못 쓰면), Ollama만 로그인 세션의 LaunchAgent나 Ollama.app으로 바꾼다.
+- **지연 다시 재기**: 5초·동시 5명 목표는 옛 PC 기준으로 잰 값이다. 맥에서 `bench_voice.py`로 다시 잰다.
+  - TTS 풀 설정(`TTS_POOL_SIZE` 5 × `TTS_THREADS` 2)도 맥의 코어 수에 맞는지 확인한다.
+  - 통합 메모리가 충분하면 `gemma4:26b`가 전부 GPU에서 돌 수 있다.
+
+## 6. 남은 운영 과제
 
 - 요청 횟수 제한(rate limit)
 - DB 정기 백업 자동화

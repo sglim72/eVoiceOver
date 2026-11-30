@@ -13,6 +13,8 @@
 # 비밀 정보 (Google OAuth 등은 ~/.config/evoiceover/google.env, 저장소 밖에 둔다)
 .env*
 *.env
+# 서버 이전 묶음 (DB + 비밀 설정. deploy/export-for-migration.sh가 홈에 만들지만 혹시 저장소에 두더라도 올리지 않는다)
+evoiceover-migration-*.tar.gz
 
 # PoC (Python): 가상환경, 내려받은 모델, 생성된 음성·측정 결과
 poc/tts/.venv-*/

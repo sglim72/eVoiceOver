@@ -1,127 +1,131 @@
-# 작업 이어가기 메모 (2026-11-30 갱신)
+# 작업 이어가기 메모 (2026-11-30 갱신, 다른 서버로 이어가기 전)
 
 다음 작업을 시작할 때 이 문서를 먼저 읽는다. 상세 근거와 측정값은 [develop-process.md](develop-process.md)의 단계별 결과와 결정 기록에 있다.
+작업을 다른 서버에서 이어간다. 새 서버에서 할 일은 2장, 이어서 할 개발은 3장에 있다.
 
 ## 1. 현재 위치
 
 | 단계 | 상태 |
 |---|---|
-| 0~5 | 완료 (요구사항, TTS 선정, 골격, Ollama 연동, TTS 연동, 파이프라인) |
-| 6 | 완료 (2026-11-25 실제 Google 로그인 확인) |
-| **7** | **구현 완료, 브라우저 실사용 확인·사용자 반응 수집 중** ← 여기서 멈춤 |
-| 8 | 테스트·품질 정비 — 미착수 |
-| 9 | 배포·운영 (HTTPS, Google 동의 화면 게시 등) — 미착수 |
+| 0~6 | 완료 (요구사항, TTS 선정, 골격, Ollama·TTS 연동, 파이프라인, SQLite + Google 로그인) |
+| 7 | 구현 완료. 브라우저 실사용 확인·사용자 반응 수집 중 |
+| 8 | 테스트·품질 정비: 미착수 (부하 측정 기록이 완료 조건) |
+| 9 | 배포·운영: 진행 중. 외부 접속(HTTPS) 운영 중. 남은 일은 rate limit, DB 백업, Google 동의 화면 게시 |
 
-- 빌드·테스트: `cargo test` 132건 통과 (2026-11-30), `cargo clippy --all-targets -- -D warnings` 경고 없음
-- 동작 구성: 브라우저 → Rust 서버(axum) → 로컬 Ollama `gemma4:e4b`(GPU) → 문장 분할 → 텍스트 전처리 → Supertonic 3 TTS(CPU, sherpa-onnx) → 문장 순서대로 음성 전달
-- 로그인: Google OpenID Connect, 사용자당 대화 하나를 SQLite(`data/evoiceover.db`)에 저장
+- 코드: 커밋 `673379e`가 최신이며, 작업 트리는 깨끗하다. `cargo test` 132개 통과, clippy 경고 없음 (2026-11-30).
+- 원격: `origin`을 GitHub 비공개 저장소로 추가했지만 **아직 푸시하지 않았다**. 새 서버로 옮기기 전에 `git push -u origin main`을 해야 한다.
+- 동작 구성: 브라우저 → Caddy(HTTPS) → Rust 서버(axum) → 로컬 Ollama(GPU) → 문장 분할 → 텍스트 전처리 → Supertonic 3 TTS(CPU) → 문장 순서대로 음성 전달.
 
-## 2. 내일 바로 할 일
+### 지금 운영 서버(기존 PC)의 상태
 
-### (1) ~~Google OAuth 클라이언트 준비 → 실제 로그인 확인~~ (2026-11-25 완료, 아래는 다른 PC에 다시 설정할 때의 절차)
-1. Google Cloud Console → API 및 서비스 → 사용자 인증 정보 → **OAuth 클라이언트 ID (웹 애플리케이션)** 생성
-   - 승인된 리디렉션 URI: `http://localhost:8080/auth/google/callback`
-   - 동의 화면이 "테스트" 상태면 본인 계정을 **테스트 사용자**로 추가
-2. 서버 PC에서 저장소 밖에 자격 증명 파일을 만든다. **채팅·코드·문서에 붙여 넣지 않는다.**
-   ```bash
-   mkdir -p ~/.config/evoiceover && touch ~/.config/evoiceover/google.env && chmod 600 ~/.config/evoiceover/google.env
-   nano ~/.config/evoiceover/google.env
-   #   GOOGLE_CLIENT_ID=...
-   #   GOOGLE_CLIENT_SECRET=...
-   ```
-3. 실행과 확인
-   ```bash
-   cd ~/workspace/eVoiceOver
-   set -a; . ~/.config/evoiceover/google.env; set +a; cargo run --release
-   ```
-   - 브라우저: `http://localhost:8080/auth/google/login` → 로그인 → `/`로 이동(화면이 없어 404, 정상) → `http://localhost:8080/me`에서 `{"logged_in":true}` 확인
-   - 다른 PC에서 SSH로 작업 중이면 `ssh -L 8080:localhost:8080 서버주소`로 포트를 연결한 뒤, 그 PC 브라우저에서 연다.
-4. 확인이 끝나면 6단계를 "완료"로 표시한다.
+| 기능 | 상태 |
+|---|---|
+| 외부 접속 | 운영 중 (Caddy + Let's Encrypt, 인증서는 자동 갱신) |
+| 로그인·사용 신청 | 운영 중. 허용 목록 1개, 관리자 설정됨. 신청 승인을 실제로 해 봄 |
+| 답변 모델 | 관리자가 `gemma4:26b`로 정함. 이 PC(8 GB VRAM)에서는 **17% CPU / 83% GPU로 일부가 CPU에서 돈다.** 동시 5명이면 5초 목표를 넘는다(측정 5.1~10.5초). 기본값은 `gemma4:e4b` |
+| 웹 검색 | 운영 중 (2026-11-30 실제 검색 확인: 첫 음성 0.26초, 검색 0.67초) |
+| 현재 시각 | 2026-11-30 22:18 재시작으로 반영됨 |
+| 날씨 | 코드는 완료, **꺼져 있음** (`KMA_SERVICE_KEY` 없음) |
 
-### (2) 성능 개선 (둘 다 적용. 5초 여유는 여전히 부족 → 후속 결정 필요)
-6단계 회귀 측정(동시 5명, 대화 이력이 쌓인 상태, 모델이 이미 올라와 있는 30건)에서 최악 4.95초가 나왔고 **1건은 5.05초**였다. 5초 목표의 여유가 거의 없다.
+## 2. 새 서버(macOS)로 옮기기
 
-| # | 개선안 | 해결하는 원인 | 영향 |
-|---|---|---|---|
-| 1 | ~~첫 문장 TTS 우선 처리~~ → **2026-11-25 적용, 효과 없음** | 측정해 보니 대기가 아니라 합성 시간 자체가 원인 (긴 첫 문장 × 5개 동시 CPU 합성, 71자 기준 1.07 → 2.77초) | 안전장치로 유지. 다음 후보: 첫 문장 짧게 유도(프롬프트), 쉼표 분할 재측정, `num_steps` 낮춤 — develop-process.md 6단계 기록 참고 |
-| 2 | ~~모델 상주 정책~~ → **2026-11-25 적용 완료**: 상주 1시간(`OLLAMA_KEEP_ALIVE=1h`) + 서버 시작 시 예열(`OLLAMA_WARMUP=true`) | 콜드 스타트 (첫 음성 최대 6.75초) | 예열 후 첫 토큰 0.29초 확인. 1시간 넘게 요청이 없으면 여전히 콜드 스타트 |
+다음 서버는 **macOS**다. DB와 설정을 그대로 가져가는 절차와 스크립트를 만들어 두었다. 자세한 내용은 [deploy.md](deploy.md) 5장에 있다.
 
-- 그 밖의 원인: 대화 이력이 프롬프트에 들어가 첫 토큰이 0.1초에서 0.3~0.5초로 늦어짐 → 8단계 부하 측정에서 `EVO_HISTORY_MAX_MESSAGES`(현재 20)를 조정할지 검토한다.
+```bash
+# 옛 서버 (Linux): DB + ~/.config/evoiceover 를 한 파일로 (연습은 옵션 없이, 실제 이전은 --final)
+deploy/export-for-migration.sh --final
+scp ~/evoiceover-migration-<시각>.tar.gz <계정>@<맥>:~/
 
-### (3) 7단계 Client — 구현 완료 (2026-11-25)
-- 브라우저에서 `http://localhost:8080/` 을 연다 (주소는 `EVO_PUBLIC_URL`과 같아야 함. `127.0.0.1`로 열면 WebSocket이 403).
-- 규격: [client-protocol.md](client-protocol.md). 서버 `src/ws.rs`, 화면 `static/index.html`.
-- 연결이 끊기면 Ollama 생성이 멈추는 것을 실제로 확인했다 (3.21초짜리 답변을 1.5초에 끊자 Ollama도 1.5초에 종료).
-- 모델 선택 (2026-11-26): 별도 페이지 `http://localhost:8080/select-model`. 목록은 Ollama 설치 모델 전체(들어올 때마다 새로 읽음), 기본은 `gemma4:e4b`. `gemma4:26b` 설치 완료·목록에 표시됨 (1명 첫 음성 2.2~2.9초, 동시 5명 5.1~10.5초로 목표 미달, e4b에서 전환 시 18초). **결정 필요**: magnum·nemomix 등 다른 작업용 모델도 모든 사용자에게 보이는데 제외할지. 12b는 동시 5명에서 첫 음성 5.8~8.2초로 목표 미달. 사용자마다 다른 모델을 고르면 GPU에서 모델을 계속 바꿔 올려 모두 느려진다 → 시험·비교용.
-- 사용자별 목소리·속도 (2026-11-26): `/select-voice`에서 화자 0~9 미리 듣기, 속도 0.7~1.5배. 모델·목소리·속도는 모두 계정 설정으로 DB(`user_settings`)에 저장된다 (다른 기기에서도 유지).
-- 남은 일: 브라우저 실사용 확인(음성 끊김, 새로고침 후 복원), 사용자 반응을 듣고 개선 (반응을 모으는 기능이 필요한지 결정).
-- 보류한 성능 후속: 첫 문장 짧게 유도 / 쉼표 분할 재측정 / `num_steps` 낮춤 — 사용자 반응을 보고 정한다.
+# 새 서버 (macOS): Xcode CLT, Homebrew 설치 후. 두 저장소를 ~/workspace에 나란히 받고
+cd ~/workspace/eVoiceOver
+deploy/macos/install.sh <도메인> --import ~/evoiceover-migration-<시각>.tar.gz
+```
 
-### (4) 외부 접속 — 운영 중, 사용 신청 기능 추가 (2026-11-29)
-- 방식: 도메인 + Caddy(HTTPS) + 공유기 포트포워딩, 이메일 허용 목록(`EVO_ALLOWED_EMAILS`). 절차는 [deploy.md](deploy.md) 3장.
-- 설치 완료 (2026-11-28): systemd `evoiceover`(서비스 계정)·`caddy` 실행·자동 시작. Let's Encrypt 인증서(2027-02-26 만료, 자동 갱신), HTTP→HTTPS 308, 보안 헤더, 쿠키 없는 `/ws`·`/me`는 401. 허용 목록 1개 입력·재시작 확인(scope `openid email`). 시작 로그의 클라이언트 ID 평문 노출을 고침(`<redacted>` 확인).
-- 사용 신청 (2026-11-29, 코드 완료·배포 전): 목록 밖 계정 → `/apply`에서 메모와 함께 신청, 관리자(`EVO_ADMIN_EMAILS`)가 `/admin`에서 승인·거절. 신청자 이메일·메모는 `access_requests`에 저장(결정 기록). 테스트 99개 통과.
-- 관리 화면 확장 (2026-11-29, 코드 완료·배포 전): 첫 화면 버튼 "Admin"(관리자에게만 보임), `/admin`에서 최대 승인 인원·답변 모델 설정(`app_settings`, 마이그레이션 0004). 사용자별 모델 선택 폐지. 테스트 102개 통과.
-- **남은 일**: `evoiceover.env`에 `EVO_ADMIN_EMAILS` 입력 → `sudo systemctl restart evoiceover`(DB 마이그레이션 0003 자동 적용) → 관리자는 다시 로그인해야 관리자 세션이 된다. 외부 회선(LTE)으로 신청·승인 흐름 확인.
+- `install.sh`가 하는 일:
+  - Caddy·Ollama·Rust 설치, 묶음 가져오기(DB 검사, 경로 변환)
+  - 모델 받기(관리자가 정한 `gemma4:26b` 포함), 빌드
+  - launchd 서비스 3개(`local.evoiceover.{ollama,server,caddy}`) 기동, 방화벽·잠자기 설정
+- 사람이 직접 할 일:
+  - 공유기 포트포워딩(80·443)을 맥으로 바꾸기
+  - 검색기 서버의 `EAIWS_ALLOWED_CLIENTS`에 맥 IP 추가
+  - Ollama.app이 있으면 끄기
+  - 끝난 뒤 양쪽의 묶음 파일 지우기 (비밀 정보·개인정보가 들어 있음)
+- **실제 맥에서는 아직 돌려 보지 않았다.** 문법·plist 형식·설정 읽기만 시험했다. 처음 실행할 때 출력을 확인하고, 문제가 생기면 이 문서와 스크립트를 고친다.
+- 맥에서 확인할 것:
+  - `ollama ps`가 `100% GPU`인지 (LaunchDaemon에서 Metal을 쓰는지)
+  - `bench_voice.py`로 첫 음성 지연 재측정
+  - TTS 풀 설정(5 × 2스레드)이 맥 코어 수에 맞는지
+- 개발만 할 때는 `install.sh` 없이 `scripts/download-models.sh && cargo test && cargo run --release`로 충분하다. Ollama는 따로 띄워 둔다.
+- 기존 PC의 AMD 전용 설정(`HSA_OVERRIDE_GFX_VERSION`, GPU 대기 drop-in)은 맥에서 필요 없다.
+- macOS에서 서비스 관리:
+  - 재시작 `sudo launchctl kickstart -k system/local.evoiceover.server`
+  - 로그 `~/Library/Logs/evoiceover/server.log`
 
-### (5) 날씨 답변 — 코드 완료·배포 전 (2026-11-29)
-- 날씨를 물으면 기상청 단기예보 자료를 붙여 답한다 (`src/weather/`). 일반 웹검색은 하지 않기로 함 (결정 기록).
-- **남은 일**: 공공데이터포털에서 "기상청_단기예보 조회서비스" 서비스 키 발급 → `~/.config/evoiceover/evoiceover.env`에 `KMA_SERVICE_KEY=` 입력(채팅에 올리지 않음) → `cargo build --release` 후 `sudo systemctl restart evoiceover` → 로그 "날씨 기능 활성" 확인 → 실제 질문으로 확인. Admin에서 기본 지역 선택.
-- 실제 기상청 응답으로는 아직 확인하지 않았다 (키 없음). 응답 형식은 공식 문서 기준으로 만들고 단위 테스트로 확인.
+## 3. 이어서 할 일 (우선순위 순)
 
-### (7) 현재 시각 전달 — 코드 완료, 재시작 필요 (2026-11-30)
-- 시간을 물으면 2025년으로 답하던 문제 수정: LLM에 보내는 마지막 사용자 메시지 앞에 한국 시각을 붙임 (결정 기록).
+1. **푸시하고 macOS로 이전** (2장). 이전 후 외부 회선으로 로그인·음성·검색을 확인한다
+2. **답변 모델 결정**: 지금 운영 중인 `gemma4:26b`는 옛 PC에서 일부가 CPU로 돌아 느렸다. 맥에서 `bench_voice.py -n 5`로 재고, 목표(첫 음성 5초, 동시 5명)에 맞는 모델을 `/admin`에서 정한다.
+3. **날씨 켜기 (선택)**: 공공데이터포털에서 "기상청_단기예보 조회서비스" 키를 받아 `evoiceover.env`에 `KMA_SERVICE_KEY`를 넣는다. 아직 실제 기상청 응답으로 확인한 적이 없다 (단위 테스트만 함). 절차는 deploy.md 3.3.
+4. **웹 검색 남은 확인**: 크레이트의 실서버 통합 테스트(`eAIWebSearch/clients/rust/eaiwebsearch-client`에서 `EAIWS_IT_*` 환경 변수와 함께 `cargo test -- --ignored`). 검색기 쪽의 운영 검색 제공자는 미정이다 (지금은 SearXNG).
+5. **8단계 테스트·품질**: 실환경 E2E, 동시 5명 부하 측정과 기록. 대화 이력 때문에 첫 토큰이 0.3~0.5초로 늦어졌으므로 `EVO_HISTORY_MAX_MESSAGES`(20)를 조정할지 검토한다.
+6. **9단계 남은 일**: 요청 횟수 제한(rate limit), DB 정기 백업, Google 동의 화면 게시와 개인정보처리방침, 음성 압축(Opus) 검토.
+7. **성능 후속 (보류, 사용자 반응을 보고)**: 첫 문장을 짧게 유도하는 프롬프트, 쉼표 분할 재측정, `TTS_NUM_STEPS` 낮춤. 첫 음성 지연의 주원인은 긴 첫 문장 × CPU 동시 합성이다 ([tts-selection.md](tts-selection.md) 7장).
 
-### (6) 웹 검색 (내부망 AI 웹 검색기) — 운영 중 (2026-11-30 실제 검색 확인)
-- 사용자가 분명히 검색을 요청할 때만 "검색해 볼게요."를 먼저 말하고, 개인정보를 지운 검색어로 내부망 검색기(`../eAIWebSearch`, 다른 머신)를 불러 결과를 붙여 답한다 (`src/websearch.rs`, 크레이트 `eaiwebsearch-client` 경로 의존).
-- 확인: 가짜 검색기로 단위·통합 테스트, `gemma4:26b`에 예시 결과를 넣어 답변 확인(결과 근거 답변, 결과 속 지시 무시, 주소 안 읽음, 실패·결과 없음·검색어 없음 처리).
-- 운영 적용 (2026-11-30): 토큰 파일·`ca.crt`를 `~/.config/evoiceover/`(600)에 두고 `EAIWS_*` 설정 후 재시작. 처음에는 검색기가 옛 자체 서명 인증서를 내보내 TLS 실패 → 검색기 쪽에서 인증서 교체(SAN에 검색기 IP) 후 정상. 실제 검색: 첫 음성 0.26초, 검색 0.67초, 전체 4.9초, 로그 `웹 검색 kind="ok"`.
-- 남은 일: 크레이트의 실서버 통합 테스트(`cargo test -- --ignored`, `EAIWS_IT_*`)를 이 PC에서 돌려 보기. 검색기 쪽 운영 검색 제공자는 미정(지금은 SearXNG).
-
-## 3. 아직 열려 있는 결정·확인 사항
+## 4. 아직 열려 있는 결정·확인 사항
 
 | 항목 | 상태 |
 |---|---|
-| TTS 화자 번호 | 미정. 기본 0. 샘플: `poc/tts/out/supertonic_voices/voice_sid0~9.wav` |
-| "에이피아이"의 "피"가 약하게 들림 | 청취 확인 필요. `poc/tts/out/rust/`, `poc/tts/out/variants/` |
-| 실제 응답 음성 품질 (문장이 이어지는 자연스러움) | 청취 확인 필요. `poc/llm/out/voice/` |
+| TTS 기본 화자 | 미정, 기본 0. 사용자는 `/select-voice`에서 각자 고른다. 샘플 `poc/tts/out/`은 저장소에 없으므로 `poc/tts/bench_supertonic.py`로 다시 만든다 |
+| "에이피아이"의 "피"가 약하게 들림 | 청취 확인 필요 |
 | 대화 삭제 정책·삭제 기능 | 기획이 확정될 때까지 보관, 추후 결정 |
 | 대화 내용 암호화 | 이번 범위에서 제외 (재검토 선택지는 결정 기록에 있음) |
-| 목소리 복제(참조 음성으로 목소리 추가) | **보류** (2026-11-29). PoC 결과·재개 조건은 develop-process.md 결정 기록. 측정 스크립트 `poc/tts_clone/`(`setup.sh`, `bench_clone.py`, `prep_ref.py`, `asr.py`), 참조 녹음은 `~/.local/share/evoiceover/voice-refs/`(chmod 700, 저장소 밖) |
-| magnum 등 다른 작업의 Ollama 공유 여부 | 답변 대기. 상주 1시간 동안 gemma4:e4b가 VRAM 약 5.5 GB를 차지하므로, 공유 작업이 있으면 VRAM 부족 여부를 확인 |
-
-## 4. 서버 환경 메모 (이 PC 기준)
-
-- GPU: AMD Radeon RX 6650 XT (실제 칩 `gfx1032`, 서비스 환경에서는 `HSA_OVERRIDE_GFX_VERSION=10.3.0` 때문에 `gfx1030`으로 보임), VRAM 8 GB
-- Ollama 서비스에 추가한 설정 (`/etc/systemd/system/ollama.service.d/`)
-  - `evoiceover.conf`: `OLLAMA_NUM_PARALLEL=5`
-  - `evoiceover-gpu-wait.conf`: 부팅 직후 `rocminfo`에 GPU가 보일 때까지 최대 60초 대기 (14:05 적용, 정상 동작 확인)
-- **측정 전 필수 확인**: `ollama ps`의 PROCESSOR가 `100% GPU`인지 본다. 오늘 재부팅 직후 CPU로 동작해 측정이 무효가 된 적이 있다.
+| 목소리 복제 | **보류** (2026-11-29). 결과와 재개 조건은 [tts-selection.md](tts-selection.md) 9장. 참조 녹음은 개인정보라 기존 PC의 저장소 밖(`~/.local/share/evoiceover/voice-refs/`)에만 있다. 옮기지 않는다 |
+| Ollama를 다른 작업과 공유 | 기존 PC에서는 다른 작업의 모델(magnum 등)과 VRAM을 나눠 쓴다. 새 서버에서는 공유 여부를 확인한다 |
+| 사용자 반응 수집 | 반응을 모으는 기능이 필요한지 결정 |
 
 ## 5. 자주 쓰는 명령
 
 ```bash
-cargo test                                           # 전체 테스트
+cargo test                                           # 전체 테스트 (132개)
 cargo clippy --all-targets -- -D warnings
 cargo build --release
-COOKIE=$(./target/release/evoiceover create-session dev)   # Google 없이 테스트용 로그인 쿠키 생성 (관리자용)
-curl -N localhost:8080/chat/voice -H "cookie: $COOKIE" -H 'content-type: application/json' -d '{"message":"안녕"}'
+COOKIE=$(./target/release/evoiceover create-session dev)   # Google 없이 관리자 세션 쿠키 (로컬 전용)
+curl -N localhost:8080/chat/voice -H "cookie: $COOKIE" -H 'content-type: application/json' -d '{"message":"지금 몇 시야?"}'
 ollama ps                                            # 측정 전 100% GPU 확인
 python3 poc/llm/bench_voice.py --url http://127.0.0.1:8080 -n 5 --rounds 3   # 첫 음성 지연 측정
+
+# 운영 (macOS)
+sudo launchctl kickstart -k system/local.evoiceover.server && tail -30 ~/Library/Logs/evoiceover/server.log
+# 운영 (옛 Linux)
+sudo systemctl restart evoiceover && journalctl -u evoiceover -n 30
 ```
 
-## 6. 주요 파일
+- 운영 서버(`EVO_PUBLIC_URL=https://<도메인>`)와 개발 서버는 포트·DB를 나눈다: `EVO_BIND=127.0.0.1:18080 EVO_PUBLIC_URL=http://localhost:18080 EVO_DB_PATH=data/dev.db cargo run --release`
+- `systemctl restart` 때 "daemon-reload" 경고는 서비스 파일을 고치지 않았다면 무시해도 된다 (deploy.md 4장).
+
+## 6. 작업 원칙 (잊기 쉬운 것)
+
+- 모든 모델은 로컬에서 실행한다. 외부 호출은 Google 로그인, 기상청, 내부망 검색기뿐이다. 늘리려면 develop-process.md 결정 기록에 먼저 남긴다.
+- 비밀 값(OAuth, 기상청 키, 검색기 토큰)과 이메일은 채팅·코드·문서·로그에 남기지 않는다. 파일(600)로만 두고 설정에는 경로를 적는다.
+- 대화 내용은 info 이상 로그에 남기지 않는다.
+- 시스템 프롬프트를 고치면 문장부호(`.` `?`)가 유지되는지 다시 확인한다 (문장 분할이 의존).
+- 커밋 전에 git.md 4장의 비밀 정보 점검을 한다. 문서에는 도메인·IP·계정 이름 대신 `<도메인>` 같은 자리표시를 쓴다.
+
+## 7. 주요 파일
 
 | 경로 | 내용 |
 |---|---|
 | [develop-process.md](develop-process.md) | 단계별 계획, 결과, 결정 기록 (기준 문서) |
 | [Architecture.md](Architecture.md) | 전체 구성, 요청 흐름, 모듈, 데이터, 보안, 용량 |
-| [deploy.md](deploy.md) | 운영 환경(서비스·포트·파일 위치), 설치 절차, 운영 명령, 문제 해결 |
+| [deploy.md](deploy.md) | 운영 환경, 설치 절차, 운영 명령, 문제 해결 |
 | [client-protocol.md](client-protocol.md) | 브라우저 WebSocket 프로토콜과 HTTP API |
-| [tts-selection.md](tts-selection.md) | TTS 선정 PoC와 적용 결과(풀, 전처리, 목소리, 목소리 복제 보류) |
-| [git.md](git.md) | Git 설정, 올리지 않는 파일 기준, 커밋·배포 전 점검 |
+| [tts-selection.md](tts-selection.md) | TTS 선정 PoC와 적용 결과 (풀, 전처리, 목소리, 목소리 복제 보류) |
+| [git.md](git.md) | Git 설정, 올리지 않는 파일, 커밋·배포 전 점검 |
 | `CLAUDE.md` | 구조와 명령 요약 (Claude Code용) |
-| `src/server.rs`, `src/auth.rs`, `src/db.rs` | HTTP 엔드포인트, Google 로그인, SQLite |
+| `src/server.rs` | 라우터, `start_chat`(날씨·검색·현재 시각을 붙이는 곳) |
+| `src/websearch.rs`, `src/weather/` | 웹 검색, 날씨 |
+| `src/auth.rs`, `src/access.rs`, `src/db.rs` | 로그인, 사용 신청·관리, SQLite |
 | `src/pipeline/`, `src/textnorm/`, `src/tts.rs`, `src/supertonic.rs` | 음성 파이프라인, 전처리, TTS |
-| `migrations/0001_init.sql` | DB 스키마 |
+| `migrations/` | DB 스키마 0001~0004 |
+| `deploy/` | 설치 원본: Linux(Caddyfile, systemd, `install.sh`), macOS(`macos/install.sh`, launchd plist, `run.sh`), 이전용 `export-for-migration.sh` |
 | `poc/` | Python PoC·측정 스크립트 (Rust 빌드와 무관) |
