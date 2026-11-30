@@ -52,4 +52,9 @@ pub trait LlmClient: Send + Sync {
     fn installed_models(&self) -> BoxFuture<'static, Option<Vec<String>>> {
         Box::pin(async { None })
     }
+
+    /// 모델을 미리 적재한다 (관리자가 모델을 바꿨을 때, 서버 시작 시). 기본은 아무것도 안 함.
+    fn warm_up(&self, _model: &str) -> BoxFuture<'static, Result<(), LlmError>> {
+        Box::pin(async { Ok(()) })
+    }
 }

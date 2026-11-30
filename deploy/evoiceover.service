@@ -1,0 +1,27 @@
+# eVoiceOver systemd 서비스. deploy/install.sh가 __USER__, __DIR__, __CONF__를 바꿔
+# /etc/systemd/system/evoiceover.service로 설치한다.
+[Unit]
+Description=eVoiceOver (voice chat server)
+After=network-online.target ollama.service
+Wants=network-online.target ollama.service
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+# 설정 (EVO_PUBLIC_URL, EVO_ALLOWED_EMAILS 등). 예시는 deploy/evoiceover.env.example
+EnvironmentFile=__CONF__/evoiceover.env
+# Google OAuth 클라이언트 ID·시크릿 (권한 600, 저장소 밖)
+EnvironmentFile=__CONF__/google.env
+ExecStart=__DIR__/target/release/evoiceover
+Restart=on-failure
+RestartSec=3
+
+# 보호 설정: 쓰기는 DB 폴더만
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=__DIR__/data
+
+[Install]
+WantedBy=multi-user.target

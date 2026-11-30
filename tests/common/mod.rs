@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::Request;
-use evoiceover::auth::{AuthConfig, AuthState, SESSION_COOKIE};
+use evoiceover::auth::{AuthConfig, AuthState, EmailAllowlist, SESSION_COOKIE};
 use evoiceover::db::{Db, UserId};
 use evoiceover::llm::{ChatMessage, LlmClient, LlmError, TokenStream};
-use evoiceover::server::{self, AppState, UserLocks};
+use evoiceover::server::{self, AppState, ChatModel, UserLocks};
 use evoiceover::tts::{Audio, TtsEngine, TtsPool, Voice};
+use evoiceover::weather::Weather;
+use evoiceover::websearch::WebSearch;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -124,6 +126,8 @@ pub fn auth_config() -> AuthConfig {
         session_ttl: Duration::from_secs(3600),
         post_login_redirect: "/".into(),
         public_origin: "http://localhost:8080".into(),
+        allowed_emails: None,
+        admin_emails: None,
     }
 }
 
@@ -138,11 +142,24 @@ pub fn build_state(llm: Arc<dyn LlmClient>, db: Arc<Db>, auth: AuthConfig) -> Ap
         user_locks: Arc::new(UserLocks::default()),
         system_prompt: "SYS".into(),
         history_limit: 20,
-        default_model: "m-small".into(),
+        chat_model: Arc::new(ChatModel::new("m-small")),
+        weather: Arc::new(Weather::disabled()),
+        web_search: Arc::new(WebSearch::disabled()),
     }
 }
 
 /// 메모리 DB + 가짜 LLM·TTS + 로그인된 사용자 1명
+/// 테스트 앱의 기본 시스템 프롬프트 ("SYS" + 현재 시각 안내)
+pub fn base_system() -> String {
+    format!("SYS\n\n{}", evoiceover::server::TIME_NOTE)
+}
+
+/// LLM에 간 사용자 메시지에서 서버가 붙인 현재 시각 줄을 떼고 원문만
+pub fn strip_time(content: &str) -> &str {
+    assert!(content.starts_with("[현재 시각: "), "{content}");
+    content.split_once('\n').unwrap().1
+}
+
 pub struct TestApp {
     pub state: AppState,
     pub user_id: UserId,
@@ -155,12 +172,29 @@ impl TestApp {
         Self::with_db(llm, db, "test-sub").await
     }
 
-    /// 주어진 DB에 `google_sub` 사용자로 로그인한 상태를 만든다.
+    /// 주어진 DB에 `google_sub` 사용자로 로그인한 상태를 만든다 (일반 사용자).
     pub async fn with_db(llm: Arc<dyn LlmClient>, db: Arc<Db>, google_sub: &str) -> Self {
-        let state = build_state(llm, db.clone(), auth_config());
+        Self::login(build_state(llm, db, auth_config()), google_sub, false).await
+    }
+
+    /// 관리자(`EVO_ADMIN_EMAILS` 설정됨)로 로그인한 상태. 같은 state로 일반 사용자도 만들 수 있다 (`user_of`).
+    pub async fn admin(llm: Arc<dyn LlmClient>) -> Self {
+        let db = Arc::new(Db::open_in_memory().await.unwrap());
+        let mut auth = auth_config();
+        auth.admin_emails = EmailAllowlist::parse("admin@example.com");
+        Self::login(build_state(llm, db, auth), "admin-sub", true).await
+    }
+
+    /// 같은 서버(state)에 다른 사용자로 로그인한 상태
+    pub async fn user_of(&self, google_sub: &str) -> Self {
+        Self::login(self.state.clone(), google_sub, false).await
+    }
+
+    async fn login(state: AppState, google_sub: &str, is_admin: bool) -> Self {
+        let db = state.db.clone();
         let user_id = db.upsert_user(google_sub).await.unwrap();
         let token = db
-            .create_session(user_id, Duration::from_secs(3600))
+            .create_session_as(user_id, Duration::from_secs(3600), is_admin)
             .await
             .unwrap();
         Self {

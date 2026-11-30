@@ -16,6 +16,8 @@
 
 # PoC (Python): 가상환경, 내려받은 모델, 생성된 음성·측정 결과
 poc/tts/.venv-*/
+poc/tts_clone/.venv-*/
+poc/tts_clone/out/
 poc/tts/models/
 poc/tts/out/
 poc/llm/out/
@@ -28,3 +30,6 @@ __pycache__/
 .idea/
 *.swp
 .DS_Store
+
+# DB 보호 훅이 만든, 사용자가 직접 실행할 스크립트 (명령 내용이 들어 있음)
+.claude/db-pending/

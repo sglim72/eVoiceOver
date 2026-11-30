@@ -60,7 +60,7 @@
     background: var(--accent); color: var(--accent-text); cursor: pointer; text-decoration: none;
     display: inline-flex; align-items: center; justify-content: center;
   }
-  button.secondary { background: transparent; color: var(--muted); border: 1px solid var(--line); min-height: 36px; font-weight: 500; }
+  button.secondary, .button.secondary { background: transparent; color: var(--muted); border: 1px solid var(--line); min-height: 36px; font-weight: 500; }
   button:disabled { opacity: .5; cursor: default; }
   .row { display: flex; gap: 12px; align-items: center; font-size: 13px; color: var(--muted); margin-top: 6px; flex-wrap: wrap; }
   .row label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
@@ -72,6 +72,7 @@
 <body>
 <header>
   <h1>eVoiceOver</h1>
+  <a id="admin" class="button secondary" href="/admin" hidden>Admin</a>
   <button id="logout" class="secondary" hidden>로그아웃</button>
 </header>
 <p class="notice">
@@ -85,6 +86,7 @@
       <h2>로그인이 필요합니다</h2>
       <p>Google 계정으로 로그인하면 이전 대화를 이어서 할 수 있습니다.</p>
       <a class="button" href="/auth/google/login">Google 계정으로 로그인</a>
+      <p>처음 오셨나요? 같은 버튼으로 로그인하면, 아직 허용되지 않은 계정은 <strong>사용 신청</strong> 화면으로 이동합니다.</p>
     </section>
     <section id="chat" hidden aria-live="polite"></section>
   </div>
@@ -97,7 +99,7 @@
       <button id="send" type="submit">전송</button>
     </form>
     <div class="row">
-      <span>모델 <strong id="model-name">…</strong> · <a href="/select-model">변경</a></span>
+      <span>모델 <strong id="model-name">…</strong></span>
       <span>목소리 <strong id="voice-name">…</strong> · <a href="/select-voice">변경</a></span>
       <label><input id="voice" type="checkbox" checked> 음성 재생</label>
       <span id="status">연결 중…</span>
@@ -336,11 +338,14 @@ $("logout").addEventListener("click", async () => {
 async function loggedIn() {
   try {
     const r = await fetch("/me", { cache: "no-store" });
-    return r.ok;
+    if (!r.ok) return false;
+    const me = await r.json().catch(() => ({}));
+    $("admin").hidden = !me.admin;
+    return true;
   } catch (_) { return false; }
 }
 
-// ---------- 계정 설정 표시 (모델·목소리 선택은 /select-model, /select-voice 화면에서) ----------
+// ---------- 계정 설정 표시 (목소리 선택은 /select-voice, 모델은 관리자가 /admin에서 정함) ----------
 
 async function loadSettings() {
   try { localStorage.removeItem("evo.model"); } catch (_) {}   // 이전 버전이 쓰던 값
@@ -349,7 +354,7 @@ async function loadSettings() {
     if (!r.ok) throw new Error(r.status);
     const s = await r.json();
     const e = s.effective;
-    $("model-name").textContent = e.model + (e.model === s.defaults.model ? " (기본)" : "");
+    $("model-name").textContent = e.model;
     $("voice-name").textContent = e.voice + "번 · " + Number(e.speed).toFixed(2) + "배";
   } catch (_) {
     $("model-name").textContent = "?";

@@ -44,11 +44,16 @@ impl OllamaClient {
     /// 빈 `messages`로 요청하면 Ollama는 생성 없이 모델만 적재한다.
     /// `num_ctx`가 실제 요청과 다르면 Ollama가 모델을 다시 적재하므로 같은 값을 보낸다.
     pub async fn warm_up(&self) -> Result<(), LlmError> {
+        self.warm_up_model(&self.cfg.model).await
+    }
+
+    /// `model`을 미리 적재한다.
+    pub async fn warm_up_model(&self, model: &str) -> Result<(), LlmError> {
         let url = format!("{}/api/chat", self.cfg.base_url.trim_end_matches('/'));
         let res = self
             .http
             .post(&url)
-            .json(&self.request_body(&self.cfg.model, &[], false))
+            .json(&self.request_body(model, &[], false))
             .timeout(self.cfg.idle_timeout)
             .send()
             .await
@@ -114,6 +119,15 @@ impl LlmClient for OllamaClient {
             let tags: Tags = res.error_for_status().ok()?.json().await.ok()?;
             Some(tags.models.into_iter().map(|t| t.name).collect())
         })
+    }
+
+    fn warm_up(
+        &self,
+        model: &str,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), LlmError>> {
+        let me = self.clone();
+        let model = model.to_string();
+        Box::pin(async move { me.warm_up_model(&model).await })
     }
 
     fn chat_stream(&self, model: &str, messages: Vec<ChatMessage>) -> TokenStream {

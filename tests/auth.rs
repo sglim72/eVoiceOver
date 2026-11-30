@@ -14,7 +14,7 @@ use axum::routing::post;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use common::{FakeLlm, build_state, request};
-use evoiceover::auth::{AuthConfig, GoogleConfig, Secret};
+use evoiceover::auth::{AuthConfig, EmailAllowlist, GoogleConfig, Secret};
 use evoiceover::db::Db;
 use evoiceover::server::{self, AppState};
 use serde_json::json;
@@ -61,7 +61,7 @@ async fn spawn_mock_google() -> (String, MockGoogle) {
 fn google_auth(token_base: &str) -> AuthConfig {
     AuthConfig {
         google: Some(GoogleConfig {
-            client_id: CLIENT_ID.into(),
+            client_id: Secret(CLIENT_ID.into()),
             client_secret: Secret(CLIENT_SECRET.into()),
             redirect_uri: "http://localhost:8080/auth/google/callback".into(),
             auth_url: GoogleConfig::AUTH_URL.into(),
@@ -71,6 +71,8 @@ fn google_auth(token_base: &str) -> AuthConfig {
         session_ttl: Duration::from_secs(3600),
         post_login_redirect: "/".into(),
         public_origin: "http://localhost:8080".into(),
+        allowed_emails: None,
+        admin_emails: None,
     }
 }
 
@@ -270,4 +272,264 @@ async fn login_is_unavailable_without_google_config() {
     let state = build_state(FakeLlm::new(vec![]), db, common::auth_config());
     let res = send(&state, get("/auth/google/login", None)).await;
     assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn allowlist_requests_email_and_admits_only_listed_verified_accounts() {
+    let (base, mock) = spawn_mock_google().await;
+    let db = Arc::new(Db::open_in_memory().await.unwrap());
+    let mut auth = google_auth(&base);
+    auth.allowed_emails = EmailAllowlist::parse("kim@example.com, @team.co.kr");
+    let state = build_state(FakeLlm::new(vec![]), db, auth);
+
+    let login = |email: Option<&'static str>, verified: serde_json::Value| {
+        let state = state.clone();
+        let mock = mock.clone();
+        async move {
+            let q = start_login(&state).await;
+            assert_eq!(q["scope"], "openid email");
+            let mut c = claims(&q["nonce"], "u-allow");
+            if let Some(e) = email {
+                c["email"] = json!(e);
+            }
+            c["email_verified"] = verified;
+            *mock.claims.lock().unwrap() = c;
+            callback(&state, "c", &q["state"]).await
+        }
+    };
+
+    // 허용: 목록의 주소, 허용 도메인
+    let (status, cookie) = login(Some("KIM@example.com"), json!(true)).await;
+    assert_eq!(status, 303);
+    let cookie = cookie.unwrap();
+    assert_eq!(send(&state, get("/me", Some(&cookie))).await.status(), 200);
+    assert_eq!(login(Some("park@team.co.kr"), json!("true")).await.0, 303);
+
+    // 거부: 목록 밖, 미인증 이메일, 이메일 없음. 세션 쿠키도 발급하지 않는다.
+    for (email, verified) in [
+        (Some("lee@example.com"), json!(true)),
+        (Some("kim@example.com"), json!(false)),
+        (None, json!(true)),
+    ] {
+        let (status, cookie) = login(email, verified).await;
+        assert_eq!(status, 403, "{email:?}");
+        assert!(cookie.is_none());
+    }
+}
+
+#[tokio::test]
+async fn revoke_all_sessions_logs_everyone_out() {
+    let db = Arc::new(Db::open_in_memory().await.unwrap());
+    let app = common::TestApp::with_db(FakeLlm::new(vec![]), db.clone(), "u1").await;
+    assert_eq!(app.send(app.get("/me")).await.0, 200);
+    assert_eq!(db.delete_all_sessions().await.unwrap(), 1);
+    assert_eq!(app.send(app.get("/me")).await.0, 401);
+}
+
+/// 콜백 → (상태, 쿠키 "이름=값", 이동할 주소)
+async fn callback_full(
+    state: &AppState,
+    login_state: &str,
+) -> (StatusCode, Option<String>, Option<String>) {
+    let res = send(
+        state,
+        get(
+            &format!("/auth/google/callback?code=c&state={login_state}"),
+            None,
+        ),
+    )
+    .await;
+    let header = |name: &str| {
+        res.headers()
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    let cookie = header("set-cookie").map(|v| v.split(';').next().unwrap().to_string());
+    (res.status(), cookie, header("location"))
+}
+
+fn json_req(method: &str, uri: &str, cookie: &str, body: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("cookie", cookie)
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn access_request_flow_apply_approve_revoke() {
+    let (base, mock) = spawn_mock_google().await;
+    let db = Arc::new(Db::open_in_memory().await.unwrap());
+    let mut auth = google_auth(&base);
+    auth.allowed_emails = EmailAllowlist::parse("kim@example.com");
+    auth.admin_emails = EmailAllowlist::parse("boss@example.com");
+    let state = build_state(FakeLlm::new(vec![]), db, auth);
+
+    let login = |sub: &'static str, email: &'static str, verified: bool| {
+        let state = state.clone();
+        let mock = mock.clone();
+        async move {
+            let q = start_login(&state).await;
+            assert_eq!(q["scope"], "openid email");
+            let mut c = claims(&q["nonce"], sub);
+            c["email"] = json!(email);
+            c["email_verified"] = json!(verified);
+            *mock.claims.lock().unwrap() = c;
+            callback_full(&state, &q["state"]).await
+        }
+    };
+    let status_of = |cookie: String| {
+        let state = state.clone();
+        async move {
+            let (code, body) = request(state, get("/apply/status", Some(&cookie))).await;
+            (
+                code,
+                serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+
+    // 1. 허용 목록 밖의 사람: 세션 없이 신청용 쿠키를 받고 /apply로 간다.
+    let (code, cookie, location) = login("u-new", "new@other.com", true).await;
+    assert_eq!(code, 303);
+    assert_eq!(location.as_deref(), Some("/apply"));
+    let apply = cookie.unwrap();
+    assert!(apply.starts_with("evo_apply="), "{apply}");
+    // 신청용 쿠키로는 채팅 등 기능을 쓸 수 없다.
+    assert_eq!(send(&state, get("/me", Some(&apply))).await.status(), 401);
+    assert_eq!(
+        send(&state, get("/conversation", Some(&apply)))
+            .await
+            .status(),
+        401
+    );
+    assert_eq!(
+        send(&state, get("/admin/requests", Some(&apply)))
+            .await
+            .status(),
+        401
+    );
+    // 신청 화면이 열리고, 아직 신청 전이다.
+    assert_eq!(send(&state, get("/apply", None)).await.status(), 200);
+    let (code, s) = status_of(apply.clone()).await;
+    assert_eq!(code, 200);
+    assert_eq!(s["email"], "new@other.com");
+    assert_eq!(s["status"], "none");
+    // 쿠키 없이 / 가짜 쿠키로는 신청 정보가 없다.
+    assert_eq!(status_of("evo_apply=forged".into()).await.0, 401);
+
+    // 2. 신청 (메모 수정 포함), 잘못된 요청은 거절
+    let submit = |note: &str| json_req("POST", "/apply", &apply, json!({ "note": note }));
+    let (code, body) = request(state.clone(), submit("홍길동, 상담팀")).await;
+    assert_eq!((code, body.as_str()), (200, r#"{"status":"pending"}"#));
+    assert_eq!(
+        request(state.clone(), submit("홍길동, 상담팀 (수정)"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        status_of(apply.clone()).await.1["note"],
+        "홍길동, 상담팀 (수정)"
+    );
+    assert_eq!(
+        request(state.clone(), submit(&"가".repeat(501))).await.0,
+        400
+    );
+    let mut evil = submit("x");
+    evil.headers_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    assert_eq!(request(state.clone(), evil).await.0, 403);
+
+    // 3. 관리자: 항상 로그인되고 관리자 세션을 받는다. 허용 목록 사용자는 관리자가 아니다.
+    let (code, admin, _) = login("u-boss", "Boss@Example.com", true).await;
+    assert_eq!(code, 303);
+    let admin = admin.unwrap();
+    assert!(admin.starts_with("evo_session="));
+    let (_, me) = request(state.clone(), get("/me", Some(&admin))).await;
+    assert_eq!(me, r#"{"admin":true,"logged_in":true}"#);
+    let (_, kim, _) = login("u-kim", "kim@example.com", true).await;
+    let kim = kim.unwrap();
+    let (_, me) = request(state.clone(), get("/me", Some(&kim))).await;
+    assert_eq!(me, r#"{"admin":false,"logged_in":true}"#);
+    assert_eq!(
+        send(&state, get("/admin/requests", Some(&kim)))
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        send(&state, get("/admin/requests", None)).await.status(),
+        401
+    );
+    assert_eq!(send(&state, get("/admin", None)).await.status(), 200);
+
+    // 4. 관리자가 목록을 보고 승인한다.
+    let (code, body) = request(state.clone(), get("/admin/requests", Some(&admin))).await;
+    assert_eq!(code, 200);
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let req = &list["requests"][0];
+    assert_eq!(req["email"], "new@other.com");
+    assert_eq!(req["note"], "홍길동, 상담팀 (수정)");
+    assert_eq!(req["status"], "pending");
+    let id = req["id"].as_i64().unwrap();
+    let decide = |action: &str, cookie: &str| {
+        json_req(
+            "POST",
+            &format!("/admin/requests/{id}/{action}"),
+            cookie,
+            json!({}),
+        )
+    };
+    assert_eq!(request(state.clone(), decide("approve", &kim)).await.0, 403);
+    let mut evil = decide("approve", &admin);
+    evil.headers_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    assert_eq!(request(state.clone(), evil).await.0, 403);
+    assert_eq!(
+        request(state.clone(), decide("approve", &admin)).await.0,
+        204
+    );
+    let missing = json_req("POST", "/admin/requests/9999/approve", &admin, json!({}));
+    assert_eq!(request(state.clone(), missing).await.0, 404);
+    // 신청 화면도 승인됨을 보여 준다.
+    assert_eq!(status_of(apply.clone()).await.1["status"], "approved");
+
+    // 5. 승인된 사람은 다음 로그인부터 세션을 받는다 (관리자 아님).
+    let (code, user, location) = login("u-new", "new@other.com", true).await;
+    assert_eq!(
+        (code, location.as_deref()),
+        (StatusCode::SEE_OTHER, Some("/"))
+    );
+    let user = user.unwrap();
+    assert!(user.starts_with("evo_session="));
+    let (_, me) = request(state.clone(), get("/me", Some(&user))).await;
+    assert_eq!(me, r#"{"admin":false,"logged_in":true}"#);
+
+    // 6. 승인 취소: 바로 로그아웃되고, 다시 로그인하면 신청 화면(거절됨)으로 간다. 다시 신청해도 바뀌지 않는다.
+    assert_eq!(
+        request(state.clone(), decide("reject", &admin)).await.0,
+        204
+    );
+    assert_eq!(send(&state, get("/me", Some(&user))).await.status(), 401);
+    let (_, apply2, location) = login("u-new", "new@other.com", true).await;
+    assert_eq!(location.as_deref(), Some("/apply"));
+    let apply2 = apply2.unwrap();
+    assert_eq!(status_of(apply2.clone()).await.1["status"], "rejected");
+    let again = json_req("POST", "/apply", &apply2, json!({ "note": "다시" }));
+    let (_, body) = request(state.clone(), again).await;
+    assert_eq!(body, r#"{"status":"rejected"}"#);
+    // 관리자 세션은 영향 없음
+    assert_eq!(send(&state, get("/me", Some(&admin))).await.status(), 200);
+
+    // 7. 인증되지 않은 이메일로는 신청할 수 없다 (403, 쿠키 없음).
+    let (code, cookie, _) = login("u-x", "x@other.com", false).await;
+    assert_eq!(code, 403);
+    assert!(cookie.is_none());
+    // 관리자 이메일도 인증되지 않았으면 관리자가 아니다.
+    let (code, cookie, _) = login("u-boss2", "boss@example.com", false).await;
+    assert_eq!(code, 403);
+    assert!(cookie.is_none());
 }

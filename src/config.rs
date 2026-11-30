@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-use crate::auth::{AuthConfig, GoogleConfig, Secret};
+use crate::auth::{AuthConfig, EmailAllowlist, GoogleConfig, Secret};
 use crate::pipeline::PipelineOptions;
 
 /// 음성 출력에 맞춘 기본 시스템 프롬프트.
@@ -26,8 +26,7 @@ pub struct Config {
     pub bind: SocketAddr,
     /// 로컬 Ollama API 기본 URL (`OLLAMA_URL`)
     pub ollama_url: String,
-    /// 기본 모델 (`OLLAMA_MODEL`). 사용자가 고르지 않으면 이 모델을 쓰고, 서버 시작 시 예열한다.
-    /// 사용자는 Ollama에 설치된 다른 모델도 고를 수 있다 (`/select-model`).
+    /// 기본 모델 (`OLLAMA_MODEL`). 관리자가 `/admin`에서 다른 모델을 고르지 않으면 이 모델을 쓰고, 서버 시작 시 예열한다.
     pub ollama_model: String,
     /// 요청당 맥락 길이 (`OLLAMA_NUM_CTX`). VRAM 사용량에 직접 영향.
     pub ollama_num_ctx: u32,
@@ -45,12 +44,16 @@ pub struct Config {
     pub db_path: PathBuf,
     /// 서버의 외부 접속 주소 (`EVO_PUBLIC_URL`). Google 리디렉션 URI = `{public_url}/auth/google/callback`
     pub public_url: String,
-    /// Google OAuth 클라이언트 ID (`GOOGLE_CLIENT_ID`). 없으면 로그인 비활성.
-    pub google_client_id: Option<String>,
+    /// Google OAuth 클라이언트 ID (`GOOGLE_CLIENT_ID`). 없으면 로그인 비활성. 로그에 남지 않는다.
+    pub google_client_id: Option<Secret>,
     /// Google OAuth 클라이언트 시크릿 (`GOOGLE_CLIENT_SECRET`). 로그에 남지 않는다.
     pub google_client_secret: Option<Secret>,
     /// 로그인 유지 기간 일수 (`EVO_SESSION_DAYS`)
     pub session_days: u64,
+    /// 로그인 허용 이메일 (`EVO_ALLOWED_EMAILS`, 쉼표 구분, `@도메인` 가능). 없으면 모든 Google 계정 허용
+    pub allowed_emails: Option<EmailAllowlist>,
+    /// 관리자 이메일 (`EVO_ADMIN_EMAILS`, 형식은 허용 목록과 같음). 있으면 허용 목록 밖의 사람이 사용 신청을 할 수 있고, 관리자가 `/admin`에서 승인한다
+    pub admin_emails: Option<EmailAllowlist>,
     /// 로그인 후 이동할 경로 (`EVO_POST_LOGIN_REDIRECT`)
     pub post_login_redirect: String,
     /// Supertonic 3 모델 디렉터리 (`TTS_MODEL_DIR`)
@@ -71,6 +74,21 @@ pub struct Config {
     pub first_split_min_chars: usize,
     /// 문장 최대 글자 수 (`EVO_MAX_SENTENCE_CHARS`)
     pub max_sentence_chars: usize,
+    /// 공공데이터포털 기상청 단기예보 서비스 키 (`KMA_SERVICE_KEY`, 인코딩·디코딩 키 모두 가능).
+    /// 없으면 날씨 기능이 꺼진다. 로그에 남지 않는다.
+    pub kma_service_key: Option<Secret>,
+    /// 기상청 API 주소 (`KMA_BASE_URL`, 시험용)
+    pub kma_base_url: String,
+    /// 내부망 AI 웹 검색기 주소 (`EAIWS_URL`, 예: `https://10.0.0.20:8443`). 없으면 웹 검색이 꺼진다.
+    pub eaiws_url: Option<String>,
+    /// 검색기 접근 토큰 파일 (`EAIWS_TOKEN_FILE`, chmod 600). 값이 아니라 경로만 담는다.
+    pub eaiws_token_file: Option<PathBuf>,
+    /// 검색기 서버 인증서의 CA (PEM, `EAIWS_CA_FILE`). 지정하면 이 CA만 신뢰한다.
+    pub eaiws_ca_file: Option<PathBuf>,
+    /// mTLS 클라이언트 인증서+개인키 PEM (`EAIWS_CLIENT_PEM_FILE`, 검색기가 mTLS를 켠 경우만)
+    pub eaiws_client_pem_file: Option<PathBuf>,
+    /// 검색 요청 하나의 시간 제한 (초, `EAIWS_TIMEOUT_SECS`)
+    pub eaiws_timeout_secs: u64,
 }
 
 impl Config {
@@ -89,9 +107,11 @@ impl Config {
             public_url: env_or("EVO_PUBLIC_URL", "http://localhost:8080")
                 .trim_end_matches('/')
                 .to_string(),
-            google_client_id: non_empty_env("GOOGLE_CLIENT_ID"),
+            google_client_id: non_empty_env("GOOGLE_CLIENT_ID").map(Secret),
             google_client_secret: non_empty_env("GOOGLE_CLIENT_SECRET").map(Secret),
             session_days: parse_env("EVO_SESSION_DAYS", "30")?,
+            allowed_emails: EmailAllowlist::parse(&env_or("EVO_ALLOWED_EMAILS", "")),
+            admin_emails: EmailAllowlist::parse(&env_or("EVO_ADMIN_EMAILS", "")),
             post_login_redirect: env_or("EVO_POST_LOGIN_REDIRECT", "/"),
             tts_model_dir: env_or("TTS_MODEL_DIR", "models/supertonic-3").into(),
             tts_speaker_id: parse_env("TTS_SPEAKER_ID", "0")?,
@@ -102,6 +122,13 @@ impl Config {
             tts_max_inflight: parse_env("EVO_TTS_MAX_INFLIGHT", "2")?,
             first_split_min_chars: parse_env("EVO_FIRST_SPLIT_MIN_CHARS", "0")?,
             max_sentence_chars: parse_env("EVO_MAX_SENTENCE_CHARS", "200")?,
+            kma_service_key: non_empty_env("KMA_SERVICE_KEY").map(Secret),
+            kma_base_url: env_or("KMA_BASE_URL", crate::weather::kma::BASE_URL),
+            eaiws_url: non_empty_env("EAIWS_URL"),
+            eaiws_token_file: non_empty_env("EAIWS_TOKEN_FILE").map(Into::into),
+            eaiws_ca_file: non_empty_env("EAIWS_CA_FILE").map(Into::into),
+            eaiws_client_pem_file: non_empty_env("EAIWS_CLIENT_PEM_FILE").map(Into::into),
+            eaiws_timeout_secs: parse_env("EAIWS_TIMEOUT_SECS", "12")?,
         })
     }
 
@@ -133,6 +160,8 @@ impl Config {
             session_ttl: Duration::from_secs(self.session_days * 24 * 3600),
             post_login_redirect: self.post_login_redirect.clone(),
             public_origin: origin_of(&self.public_url),
+            allowed_emails: self.allowed_emails.clone(),
+            admin_emails: self.admin_emails.clone(),
         }
     }
 }

@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eVoiceOver 사용 신청</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7280; --line: #e3e6eb;
+    --accent: #2f5bea; --accent-text: #ffffff; --warn: #b42318; --ok: #067647;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171c; --panel: #1c2027; --text: #e6e8ec; --muted: #9aa1ad; --line: #2c323c;
+      --accent: #6f8ff5; --accent-text: #0d1117; --warn: #f97066; --ok: #47cd89;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.6 system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
+  }
+  header { padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header a { color: var(--text); text-decoration: none; font-weight: 700; font-size: 18px; }
+  main { max-width: 560px; margin: 0 auto; padding: 24px 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+  h2 { margin: 0 0 8px; font-size: 20px; }
+  p { margin: 8px 0; }
+  .muted { color: var(--muted); font-size: 14px; }
+  label { display: block; font-weight: 600; margin: 16px 0 6px; }
+  textarea {
+    width: 100%; min-height: 110px; resize: vertical; padding: 10px 12px; font: inherit;
+    border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text);
+  }
+  .count { text-align: right; font-size: 12px; color: var(--muted); }
+  button, .button {
+    min-height: 44px; padding: 0 18px; border: 0; border-radius: 10px; font: inherit; font-weight: 600;
+    background: var(--accent); color: var(--accent-text); cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; justify-content: center; margin-top: 12px;
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  .msg { margin-top: 12px; font-size: 14px; }
+  .msg.error { color: var(--warn); }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 13px; font-weight: 600; border: 1px solid var(--line); }
+  .badge.pending { color: var(--accent); }
+  .badge.approved { color: var(--ok); }
+  .badge.rejected { color: var(--warn); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header><a href="/">eVoiceOver</a></header>
+<main>
+  <div class="card">
+    <p id="loading" class="muted">확인 중…</p>
+
+    <!-- 신청용 쿠키가 없거나 만료됨 -->
+    <section id="relogin" hidden>
+      <h2>사용 신청</h2>
+      <p>사용 신청을 하려면 먼저 Google 계정으로 로그인해 주세요. 사용이 허용되지 않은 계정이면 이 화면으로 돌아옵니다.</p>
+      <a class="button" href="/auth/google/login">Google 계정으로 로그인</a>
+    </section>
+
+    <section id="form-section" hidden>
+      <h2 id="title">사용 신청</h2>
+      <p>이 계정은 아직 사용이 허용되지 않았습니다. 신청하면 관리자가 확인한 뒤 승인합니다.</p>
+      <p class="muted">신청 계정: <strong id="email"></strong></p>
+      <p id="full" class="msg error" hidden>현재 이용 정원이 모두 찼습니다. 신청은 대기로 접수되며, 자리가 나면 관리자가 승인합니다.</p>
+      <p id="state-line" class="muted" hidden>상태: <span id="badge" class="badge"></span></p>
+      <form id="form">
+        <label for="note">신청 메모 (이름, 소속, 사용 목적 등)</label>
+        <textarea id="note" maxlength="500" placeholder="예: 홍길동, ○○팀, 고객 상담 음성 안내 시험"></textarea>
+        <div class="count"><span id="count">0</span> / 500</div>
+        <p class="muted">신청하면 이 계정의 이메일과 메모가 관리자 확인용으로 서버에 저장됩니다.</p>
+        <button id="submit" type="submit">신청하기</button>
+      </form>
+      <p id="msg" class="msg" hidden></p>
+    </section>
+
+    <section id="done" hidden>
+      <h2 id="done-title"></h2>
+      <p id="done-text"></p>
+      <a id="done-link" class="button" href="/auth/google/login" hidden>다시 로그인</a>
+    </section>
+  </div>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+function show(id) {
+  for (const s of ["loading", "relogin", "form-section", "done"]) $(s).hidden = s !== id;
+}
+
+function showMsg(text, isError) {
+  $("msg").textContent = text;
+  $("msg").className = "msg" + (isError ? " error" : "");
+  $("msg").hidden = false;
+}
+
+function render(s) {
+  $("email").textContent = s.email;
+  if (s.status === "approved") {
+    show("done");
+    $("done-title").textContent = "승인되었습니다";
+    $("done-text").textContent = "다시 로그인하면 채팅을 쓸 수 있습니다.";
+    $("done-link").hidden = false;
+    return;
+  }
+  if (s.status === "rejected") {
+    show("done");
+    $("done-title").textContent = "신청이 승인되지 않았습니다";
+    $("done-text").textContent = "자세한 내용은 관리자에게 문의해 주세요.";
+    return;
+  }
+  show("form-section");
+  $("full").hidden = !s.full;
+  if (s.status === "pending") {
+    $("title").textContent = "신청 완료 — 승인 대기 중";
+    $("state-line").hidden = false;
+    $("badge").textContent = "승인 대기";
+    $("badge").className = "badge pending";
+    $("submit").textContent = "메모 수정";
+    if (!$("note").value) $("note").value = s.note || "";
+  }
+  $("count").textContent = $("note").value.length;
+}
+
+async function load() {
+  try {
+    const r = await fetch("/apply/status", { cache: "no-store" });
+    if (r.status === 401) { show("relogin"); return; }
+    if (!r.ok) throw new Error(r.status);
+    render(await r.json());
+  } catch (_) {
+    show("form-section");
+    showMsg("상태를 불러오지 못했습니다. 잠시 뒤 새로고침해 주세요.", true);
+  }
+}
+
+$("note").addEventListener("input", () => { $("count").textContent = $("note").value.length; });
+
+$("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("submit").disabled = true;
+  try {
+    const r = await fetch("/apply", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ note: $("note").value }),
+    });
+    if (r.status === 401) { show("relogin"); return; }
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) { showMsg(body.error || "신청하지 못했습니다.", true); return; }
+    await load();
+    showMsg("신청을 저장했습니다. 승인되면 다시 로그인해 주세요.", false);
+  } catch (_) {
+    showMsg("신청하지 못했습니다. 네트워크를 확인해 주세요.", true);
+  } finally {
+    $("submit").disabled = false;
+  }
+});
+
+load();
+</script>
+</body>
+</html>

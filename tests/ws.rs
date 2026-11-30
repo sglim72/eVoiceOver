@@ -273,7 +273,21 @@ async fn index_page_is_public_and_shows_ai_voice_notice() {
 #[tokio::test]
 async fn ws_chat_with_model_reports_it_and_rejects_unknown() {
     let llm = FakeLlm::new(vec!["응."]);
-    let app = TestApp::new(llm.clone()).await;
+    let app = TestApp::admin(llm.clone()).await;
+
+    // 일반 사용자는 질문마다 모델을 고를 수 없다 (관리자가 정함).
+    let user = app.user_of("plain").await;
+    let mut ws = login_ws(&user).await;
+    send(
+        &mut ws,
+        json!({"type": "chat", "message": "a", "model": "m-big"}),
+    )
+    .await;
+    let m = next_json(&mut ws).await;
+    assert_eq!(m["type"], "error");
+    assert_eq!(m["code"], "forbidden");
+    drop(ws);
+
     let mut ws = login_ws(&app).await;
 
     send(

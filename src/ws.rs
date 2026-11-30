@@ -156,6 +156,7 @@ async fn handle_client(
                     let code = match status {
                         StatusCode::CONFLICT => "busy",
                         StatusCode::BAD_REQUEST => "bad_request",
+                        StatusCode::FORBIDDEN => "forbidden",
                         StatusCode::SERVICE_UNAVAILABLE => "llm",
                         _ => "internal",
                     };
@@ -208,9 +209,13 @@ async fn handle_event(
             tracing::info!(user_id = turn.user_id, model = %turn.model, ?timings, "음성 응답 완료");
             save_turn(&*state.store, turn, &answer).await;
             (
-                vec![text(
-                    json!({ "type": "done", "model": turn.model, "timings": timings }),
-                )],
+                vec![text(json!({
+                    "type": "done",
+                    "model": turn.model,
+                    "timings": timings,
+                    "weather_ms": turn.weather_ms,
+                    "search_ms": turn.search_ms.get(),
+                }))],
                 true,
             )
         }

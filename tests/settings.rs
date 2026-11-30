@@ -1,4 +1,4 @@
-//! 사용자 설정 (모델·목소리·속도): `/settings` API와 채팅·TTS 적용.
+//! 사용자 설정 (목소리·속도): `/settings` API와 채팅·TTS 적용. 모델은 관리자가 정한다 (`tests/admin.rs`).
 
 mod common;
 
@@ -47,10 +47,8 @@ async fn partial_update_keeps_other_fields_and_null_resets() {
     assert_eq!(status, 200);
     let (_, body) = app.send(put(&app, json!({"speed": 1.2}))).await;
     assert!(body.contains(r#""speed":1.2,"#), "{body}");
-    app.send(put(&app, json!({"speed": 1.25, "model": "m-big"})))
-        .await;
+    app.send(put(&app, json!({"speed": 1.25}))).await;
     let s = get_settings(&app).await;
-    assert_eq!(s["model"], "m-big");
     assert_eq!(s["voice"], 7);
     assert_eq!(s["speed"], 1.25);
 
@@ -91,17 +89,17 @@ async fn settings_are_per_user() {
 }
 
 #[tokio::test]
-async fn chat_uses_saved_model_and_voice() {
+async fn chat_uses_admin_model_and_saved_voice() {
     let llm = FakeLlm::new(vec!["안녕하세요. ", "반가워요."]);
     let mut app = TestApp::new(llm.clone()).await;
     let (pool, _, voices) = fake_tts_pool_with_voices(2);
     app.state.tts = pool;
 
-    app.send(put(
-        &app,
-        json!({"model": "m-big", "voice": 4, "speed": 0.9}),
-    ))
-    .await;
+    // 사용자는 모델을 고를 수 없다.
+    let (status, _) = app.send(put(&app, json!({"model": "m-big"}))).await;
+    assert_eq!(status, 400);
+    app.send(put(&app, json!({"voice": 4, "speed": 0.9}))).await;
+    app.state.chat_model.set("m-big"); // 관리자가 바꾼 것과 같음
     let (status, _) = app
         .send(app.post("/chat/voice", json!({"message": "hi"})))
         .await;
@@ -116,9 +114,9 @@ async fn chat_uses_saved_model_and_voice() {
     assert!(got.iter().all(|v| *v == expected), "{got:?}");
 }
 
-/// 저장한 모델이 나중에 Ollama에서 지워져도 대화는 기본 모델로 계속된다.
+/// 예전에 사용자가 골라 저장한 모델은 무시하고 관리자가 정한 모델을 쓴다.
 #[tokio::test]
-async fn removed_saved_model_falls_back_to_default() {
+async fn old_user_saved_model_is_ignored() {
     let llm = FakeLlm::new(vec!["응."]);
     let app = TestApp::new(llm.clone()).await;
     app.state

@@ -10,7 +10,14 @@
 //! OpenID Connect Core 3.1.3.7 (6)에 따라 TLS 서버 검증으로 발급자 검증을 대신하고 서명 검증은 생략한다.
 //! 대신 iss·aud·exp·nonce는 반드시 검증한다.
 //!
-//! 저장 정보: Google `sub`만 저장한다 (scope `openid`). 이메일·이름은 요청하지도 저장하지도 않는다.
+//! 저장 정보: 사용자(`users`)는 Google `sub`만 저장한다. 이메일·이름은 저장하지 않는다.
+//! - 허용 목록(`EVO_ALLOWED_EMAILS`)도 관리자(`EVO_ADMIN_EMAILS`)도 없으면 scope `openid`만 요청한다 (이메일도 받지 않음).
+//! - 둘 중 하나라도 있으면 scope `openid email`을 요청해, 로그인 순간에 이메일(인증된 것만)을 목록과 비교하고 버린다.
+//!   통과 조건: 허용 목록에 있음, 관리자임, 또는 관리자가 승인한 사용 신청이 있음 (`sub` 기준).
+//! - 통과하지 못했고 관리자가 설정되어 있으면, 세션 대신 30분짜리 신청용 쿠키(`evo_apply`, 서버 메모리)를 주고
+//!   `/apply`(사용 신청 화면, [`crate::access`])로 보낸다. 신청하면 그때만 이메일과 메모를 `access_requests`에 저장한다.
+//! - 이메일은 로그에 남기지 않는다.
+//!
 //! OAuth 클라이언트 ID·시크릿은 환경 변수로만 받고, 로그에 남기지 않는다.
 
 use std::collections::HashMap;
@@ -30,12 +37,17 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::db::{UserId, now_secs, random_token};
+use crate::db::{AccessStatus, UserId, now_secs, random_token};
 use crate::server::AppState;
 
 pub const SESSION_COOKIE: &str = "evo_session";
+/// 사용 신청 화면용 쿠키. 로그인 세션이 아니라 신청할 권한만 있다.
+pub const APPLY_COOKIE: &str = "evo_apply";
 const LOGIN_TTL: Duration = Duration::from_secs(600);
 const MAX_PENDING_LOGINS: usize = 10_000;
+/// 신청용 쿠키 유효 시간
+pub const APPLY_TTL: Duration = Duration::from_secs(1800);
+const MAX_APPLICANTS: usize = 10_000;
 const GOOGLE_ISSUERS: [&str; 2] = ["https://accounts.google.com", "accounts.google.com"];
 
 /// 로그에 값이 찍히지 않는 문자열 (시크릿 보관용)
@@ -50,7 +62,8 @@ impl fmt::Debug for Secret {
 
 #[derive(Clone, Debug)]
 pub struct GoogleConfig {
-    pub client_id: String,
+    /// 로그에 남지 않도록 Secret으로 감싼다 (프로젝트 규칙: ID도 로그·문서에 남기지 않음)
+    pub client_id: Secret,
     pub client_secret: Secret,
     /// Google 콘솔에 등록한 리디렉션 URI와 정확히 같아야 한다.
     pub redirect_uri: String,
@@ -61,6 +74,52 @@ pub struct GoogleConfig {
 impl GoogleConfig {
     pub const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
     pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+}
+
+/// 로그인을 허용할 이메일 목록 (`EVO_ALLOWED_EMAILS`, 쉼표 구분).
+/// 항목이 `@`로 시작하면 그 도메인 전체를 허용한다 (예: `@example.com`). 대소문자는 구분하지 않는다.
+/// 이메일은 개인정보이므로 `Debug`에는 개수만 찍힌다.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EmailAllowlist(Vec<String>);
+
+impl EmailAllowlist {
+    /// 빈 항목은 무시한다. 남는 항목이 없으면 None.
+    pub fn parse(list: &str) -> Option<Self> {
+        let entries: Vec<String> = list
+            .split(',')
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        (!entries.is_empty()).then_some(Self(entries))
+    }
+
+    pub fn allows(&self, email: &str) -> bool {
+        let email = email.trim().to_ascii_lowercase();
+        let Some((local, domain)) = email.rsplit_once('@') else {
+            return false;
+        };
+        if local.is_empty() || domain.is_empty() {
+            return false;
+        }
+        self.0.iter().any(|entry| match entry.strip_prefix('@') {
+            Some(d) => d == domain,
+            None => *entry == email,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for EmailAllowlist {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EmailAllowlist({}개)", self.0.len())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +133,27 @@ pub struct AuthConfig {
     pub post_login_redirect: String,
     /// 브라우저가 접속하는 origin (`EVO_PUBLIC_URL`의 scheme://host:port). WebSocket Origin 검사용
     pub public_origin: String,
+    /// None 이면 (관리자도 없을 때) Google 계정이 있는 누구나 로그인할 수 있다.
+    pub allowed_emails: Option<EmailAllowlist>,
+    /// 관리자 (`EVO_ADMIN_EMAILS`). 항상 로그인할 수 있고, 사용 신청을 승인한다.
+    /// 설정되어 있을 때만 허용 목록 밖의 사람이 사용 신청을 할 수 있다.
+    pub admin_emails: Option<EmailAllowlist>,
+}
+
+impl AuthConfig {
+    /// 로그인할 수 있는 계정이 제한되어 있는지 (허용 목록이나 관리자가 설정됨).
+    pub fn restricted(&self) -> bool {
+        self.allowed_emails.is_some() || self.admin_emails.is_some()
+    }
+}
+
+/// 허용 목록 밖에서 로그인해 사용 신청 화면으로 보내진 사람. 서버 메모리에만 있다.
+#[derive(Clone)]
+pub struct Applicant {
+    pub sub: String,
+    /// Google이 확인한(verified) 이메일
+    pub email: String,
+    created: Instant,
 }
 
 struct PendingLogin {
@@ -86,6 +166,8 @@ pub struct AuthState {
     pub config: AuthConfig,
     http: reqwest::Client,
     pending: Mutex<HashMap<String, PendingLogin>>,
+    /// 신청용 쿠키 토큰 → 신청자
+    applicants: Mutex<HashMap<String, Applicant>>,
 }
 
 impl AuthState {
@@ -98,7 +180,36 @@ impl AuthState {
             config,
             http,
             pending: Mutex::new(HashMap::new()),
+            applicants: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// 신청용 쿠키 값으로 신청자를 찾는다 (만료되었으면 None).
+    pub fn applicant(&self, headers: &HeaderMap) -> Option<Applicant> {
+        let token = cookie_value(headers, APPLY_COOKIE)?;
+        let map = self.applicants.lock().unwrap();
+        map.get(&token)
+            .filter(|a| a.created.elapsed() < APPLY_TTL)
+            .cloned()
+    }
+
+    /// 신청자를 등록하고 쿠키에 넣을 토큰을 돌려준다.
+    fn add_applicant(&self, sub: String, email: String) -> anyhow::Result<String> {
+        let token = random_token()?;
+        let mut map = self.applicants.lock().unwrap();
+        map.retain(|_, a| a.created.elapsed() < APPLY_TTL);
+        if map.len() >= MAX_APPLICANTS {
+            anyhow::bail!("신청 대기자가 너무 많음");
+        }
+        map.insert(
+            token.clone(),
+            Applicant {
+                sub,
+                email,
+                created: Instant::now(),
+            },
+        );
+        Ok(token)
     }
 }
 
@@ -116,6 +227,8 @@ pub fn routes() -> Router<AppState> {
 #[derive(Debug, Clone, Copy)]
 pub struct CurrentUser {
     pub user_id: UserId,
+    /// 관리자 로그인으로 만든 세션인지 (관리자 권한은 [`crate::access::AdminUser`]로 확인한다)
+    pub is_admin: bool,
 }
 
 impl FromRequestParts<AppState> for CurrentUser {
@@ -132,8 +245,8 @@ impl FromRequestParts<AppState> for CurrentUser {
         let Some(token) = session_cookie(&parts.headers) else {
             return Err(unauthorized());
         };
-        match state.db.session_user(&token).await {
-            Ok(Some(user_id)) => Ok(CurrentUser { user_id }),
+        match state.db.session(&token).await {
+            Ok(Some((user_id, is_admin))) => Ok(CurrentUser { user_id, is_admin }),
             Ok(None) => Err(unauthorized()),
             Err(e) => {
                 tracing::error!(error = %e, "세션 조회 실패");
@@ -144,22 +257,38 @@ impl FromRequestParts<AppState> for CurrentUser {
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    cookie_value(headers, SESSION_COOKIE)
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == SESSION_COOKIE)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
         .filter(|v| !v.is_empty())
 }
 
 fn session_cookie_header(token: &str, max_age_secs: u64, secure: bool) -> String {
+    cookie_header(SESSION_COOKIE, token, max_age_secs, secure)
+}
+
+fn cookie_header(name: &str, value: &str, max_age_secs: u64, secure: bool) -> String {
     format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{}",
+        "{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{}",
         if secure { "; Secure" } else { "" }
     )
+}
+
+/// 상태를 바꾸는 요청(POST)의 `Origin`이 있으면 `EVO_PUBLIC_URL`의 origin과 같아야 한다.
+/// (SameSite=Lax 쿠키로 다른 사이트의 POST는 이미 막히지만, 한 겹 더 막는다.)
+pub fn origin_ok(headers: &HeaderMap, config: &AuthConfig) -> bool {
+    headers
+        .get(header::ORIGIN)
+        .is_none_or(|o| o.as_bytes() == config.public_origin.as_bytes())
 }
 
 // ---------- 핸들러 ----------
@@ -178,6 +307,12 @@ async fn login(State(state): State<AppState>) -> Response {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let code_challenge = B64URL.encode(Sha256::digest(code_verifier.as_bytes()));
+    // 허용 목록·관리자를 확인할 때만 이메일을 요청한다.
+    let scope = if state.auth.config.restricted() {
+        "openid email"
+    } else {
+        "openid"
+    };
 
     {
         let mut pending = state.auth.pending.lock().unwrap();
@@ -198,10 +333,10 @@ async fn login(State(state): State<AppState>) -> Response {
     let url = reqwest::Url::parse_with_params(
         &google.auth_url,
         &[
-            ("client_id", google.client_id.as_str()),
+            ("client_id", google.client_id.0.as_str()),
             ("redirect_uri", google.redirect_uri.as_str()),
             ("response_type", "code"),
-            ("scope", "openid"),
+            ("scope", scope),
             ("state", login_state.as_str()),
             ("nonce", nonce.as_str()),
             ("code_challenge", code_challenge.as_str()),
@@ -242,17 +377,70 @@ async fn callback(State(state): State<AppState>, Query(q): Query<CallbackQuery>)
         return fail("유효하지 않거나 만료된 로그인 요청 (다시 시도해 주세요)");
     };
 
-    let sub = match exchange_code(&state.auth.http, &google, &code, &pending).await {
-        Ok(sub) => sub,
+    let identity = match exchange_code(&state.auth.http, &google, &code, &pending).await {
+        Ok(identity) => identity,
         Err(e) => {
             tracing::warn!(error = %e, "Google 로그인 검증 실패");
             return fail("Google 응답 검증 실패");
         }
     };
+    let config = &state.auth.config;
+    let mut is_admin = false;
+    if config.restricted() {
+        // 이메일은 개인정보이므로 로그에 남기지 않는다.
+        let email = identity
+            .email
+            .as_deref()
+            .filter(|_| identity.email_verified);
+        let in_list = |list: &Option<EmailAllowlist>| matches!((list, email), (Some(l), Some(e)) if l.allows(e));
+        is_admin = in_list(&config.admin_emails);
+        let allowed = is_admin
+            || in_list(&config.allowed_emails)
+            || match state.db.access_status(&identity.sub).await {
+                Ok(s) => s == Some(AccessStatus::Approved),
+                Err(e) => {
+                    tracing::error!(error = %e, "사용 신청 상태 조회 실패");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+        if !allowed {
+            // 관리자가 있으면 사용 신청 화면으로 보낸다 (인증된 이메일이 있어야 신청할 수 있다).
+            if config.admin_emails.is_some()
+                && let Some(email) = email
+            {
+                return match state.auth.add_applicant(identity.sub, email.to_string()) {
+                    Ok(token) => {
+                        let cookie = cookie_header(
+                            APPLY_COOKIE,
+                            &token,
+                            APPLY_TTL.as_secs(),
+                            config.cookie_secure,
+                        );
+                        ([(header::SET_COOKIE, cookie)], Redirect::to("/apply")).into_response()
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "사용 신청 화면 이동 실패");
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "잠시 뒤 다시 시도해 주세요.",
+                        )
+                            .into_response()
+                    }
+                };
+            }
+            tracing::warn!("허용 목록에 없는 계정의 로그인 거부");
+            return (
+                StatusCode::FORBIDDEN,
+                "로그인 실패: 사용이 허용되지 않은 계정입니다. 관리자에게 문의해 주세요.",
+            )
+                .into_response();
+        }
+    }
+    let sub = identity.sub;
 
-    let ttl = state.auth.config.session_ttl;
+    let ttl = config.session_ttl;
     let token = match state.db.upsert_user(&sub).await {
-        Ok(user_id) => state.db.create_session(user_id, ttl).await,
+        Ok(user_id) => state.db.create_session_as(user_id, ttl, is_admin).await,
         Err(e) => Err(e),
     };
     match token {
@@ -282,8 +470,9 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, clear)]).into_response()
 }
 
-async fn me(_user: CurrentUser) -> Json<serde_json::Value> {
-    Json(json!({ "logged_in": true }))
+async fn me(State(state): State<AppState>, user: CurrentUser) -> Json<serde_json::Value> {
+    let admin = user.is_admin && state.auth.config.admin_emails.is_some();
+    Json(json!({ "logged_in": true, "admin": admin }))
 }
 
 // ---------- Google 토큰 교환과 ID 토큰 검증 ----------
@@ -299,12 +488,12 @@ async fn exchange_code(
     google: &GoogleConfig,
     code: &str,
     pending: &PendingLogin,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<VerifiedIdentity> {
     let res = http
         .post(&google.token_url)
         .form(&[
             ("code", code),
-            ("client_id", google.client_id.as_str()),
+            ("client_id", google.client_id.0.as_str()),
             ("client_secret", google.client_secret.0.as_str()),
             ("redirect_uri", google.redirect_uri.as_str()),
             ("grant_type", "authorization_code"),
@@ -323,7 +512,7 @@ async fn exchange_code(
     let id_token = body
         .id_token
         .ok_or_else(|| anyhow::anyhow!("응답에 id_token 없음"))?;
-    verify_id_token(&id_token, &google.client_id, &pending.nonce, now_secs())
+    verify_id_token(&id_token, &google.client_id.0, &pending.nonce, now_secs())
 }
 
 #[derive(Deserialize)]
@@ -333,15 +522,25 @@ struct IdTokenClaims {
     sub: String,
     exp: i64,
     nonce: Option<String>,
+    email: Option<String>,
+    /// Google은 bool로 주지만 문자열 "true"로 오는 경우도 있어 둘 다 받는다.
+    email_verified: Option<serde_json::Value>,
 }
 
-/// ID 토큰의 클레임을 검증하고 `sub`를 돌려준다. (서명 검증 생략 이유는 모듈 문서 참고)
+/// 검증을 통과한 ID 토큰의 신원 정보. `email`은 scope에 `email`을 요청했을 때만 있다.
+pub struct VerifiedIdentity {
+    pub sub: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+}
+
+/// ID 토큰의 클레임을 검증하고 신원 정보를 돌려준다. (서명 검증 생략 이유는 모듈 문서 참고)
 pub fn verify_id_token(
     id_token: &str,
     client_id: &str,
     expected_nonce: &str,
     now: i64,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<VerifiedIdentity> {
     let payload = id_token
         .split('.')
         .nth(1)
@@ -369,7 +568,16 @@ pub fn verify_id_token(
     if claims.sub.is_empty() {
         anyhow::bail!("sub 없음");
     }
-    Ok(claims.sub)
+    let email_verified = match &claims.email_verified {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s == "true",
+        _ => false,
+    };
+    Ok(VerifiedIdentity {
+        sub: claims.sub,
+        email: claims.email,
+        email_verified,
+    })
 }
 
 #[cfg(test)]
@@ -386,14 +594,68 @@ mod tests {
 
     #[test]
     fn accepts_valid_token() {
-        assert_eq!(
-            verify_id_token(&token(valid()), "cid", "n", 1000).unwrap(),
-            "123"
-        );
+        let id = verify_id_token(&token(valid()), "cid", "n", 1000).unwrap();
+        assert_eq!(id.sub, "123");
+        assert!(id.email.is_none() && !id.email_verified);
         let mut c = valid();
         c["iss"] = json!("accounts.google.com");
         c["aud"] = json!(["other", "cid"]);
-        assert_eq!(verify_id_token(&token(c), "cid", "n", 1000).unwrap(), "123");
+        assert_eq!(
+            verify_id_token(&token(c), "cid", "n", 1000).unwrap().sub,
+            "123"
+        );
+
+        for (v, expected) in [
+            (json!(true), true),
+            (json!("true"), true),
+            (json!(false), false),
+        ] {
+            let mut c = valid();
+            c["email"] = json!("a@b.com");
+            c["email_verified"] = v;
+            let id = verify_id_token(&token(c), "cid", "n", 1000).unwrap();
+            assert_eq!(id.email.as_deref(), Some("a@b.com"));
+            assert_eq!(id.email_verified, expected);
+        }
+    }
+
+    #[test]
+    fn google_config_debug_hides_client_id_and_secret() {
+        let g = GoogleConfig {
+            client_id: Secret("my-client-id.apps.googleusercontent.com".into()),
+            client_secret: Secret("my-secret".into()),
+            redirect_uri: "https://x/cb".into(),
+            auth_url: GoogleConfig::AUTH_URL.into(),
+            token_url: GoogleConfig::TOKEN_URL.into(),
+        };
+        let s = format!("{g:?}");
+        assert!(
+            !s.contains("my-client-id") && !s.contains("my-secret"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn email_allowlist_matches_addresses_and_domains() {
+        let a = EmailAllowlist::parse(" Kim@Example.com, @team.co.kr ,, ").unwrap();
+        assert_eq!(a.len(), 2);
+        for (email, ok) in [
+            ("kim@example.com", true),
+            ("KIM@EXAMPLE.COM", true),
+            ("lee@example.com", false),
+            ("anyone@team.co.kr", true),
+            ("x@sub.team.co.kr", false),
+            ("x@evilteam.co.kr", false),
+            ("@team.co.kr", false),
+            ("team.co.kr", false),
+            ("", false),
+        ] {
+            assert_eq!(a.allows(email), ok, "{email}");
+        }
+        assert!(EmailAllowlist::parse(" , ").is_none());
+        assert!(EmailAllowlist::parse("").is_none());
+        // 이메일이 로그에 찍히지 않는다
+        assert_eq!(format!("{a:?}"), "EmailAllowlist(2개)");
     }
 
     #[test]

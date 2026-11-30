@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eVoiceOver Admin</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7280; --line: #e3e6eb;
+    --accent: #2f5bea; --accent-text: #ffffff; --warn: #b42318; --ok: #067647;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171c; --panel: #1c2027; --text: #e6e8ec; --muted: #9aa1ad; --line: #2c323c;
+      --accent: #6f8ff5; --accent-text: #0d1117; --warn: #f97066; --ok: #47cd89;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.6 system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
+  }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header a.home { color: var(--text); text-decoration: none; font-weight: 700; font-size: 18px; flex: 1; }
+  main { max-width: 760px; margin: 0 auto; padding: 20px 16px; }
+  h2 { font-size: 18px; margin: 20px 0 8px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .item { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin: 10px 0; }
+  .top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .email { font-weight: 600; word-break: break-all; flex: 1; min-width: 0; }
+  .note { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; }
+  .note.empty { color: var(--muted); font-style: italic; }
+  .meta { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  button {
+    min-height: 40px; padding: 0 14px; border-radius: 10px; font: inherit; font-weight: 600; cursor: pointer;
+    border: 1px solid var(--line); background: transparent; color: var(--text);
+  }
+  button.approve { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+  button.reject { color: var(--warn); }
+  button:disabled { opacity: .5; cursor: default; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); }
+  .badge.pending { color: var(--accent); }
+  .badge.approved { color: var(--ok); }
+  .badge.rejected { color: var(--warn); }
+  .msg { color: var(--warn); font-size: 14px; }
+  .msg.ok { color: var(--ok); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin: 10px 0; }
+  .field { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+  .field > span:first-child { font-weight: 600; min-width: 110px; }
+  select, input[type=number] {
+    min-height: 40px; padding: 0 10px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--bg); color: var(--text); font: inherit; max-width: 100%;
+  }
+  input[type=number] { width: 110px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <a class="home" href="/">eVoiceOver Admin</a>
+  <button id="refresh" type="button">새로고침</button>
+</header>
+<main>
+  <p id="msg" class="msg" hidden></p>
+  <section id="need-login" hidden>
+    <p>관리자 계정으로 로그인해 주세요.</p>
+    <a href="/auth/google/login">Google 계정으로 로그인</a>
+  </section>
+  <section id="content" hidden>
+    <h2>서버 설정</h2>
+    <div class="card">
+      <div class="field">
+        <span>답변 모델</span>
+        <select id="model"></select>
+        <button id="save-model" type="button" class="approve">적용</button>
+      </div>
+      <p class="muted">모든 사용자에게 바로 적용됩니다. 바꾸면 새 모델을 GPU에 올리는 동안(수십 초) 답변이 늦을 수 있고,
+        GPU 메모리(8 GB)에는 모델이 하나만 들어갑니다. 서버 기본값: <code id="server-default"></code></p>
+      <div class="field">
+        <span>최대 승인 인원</span>
+        <input id="max" type="number" min="0" step="1" inputmode="numeric">
+        <label><input id="unlimited" type="checkbox"> 제한 없음</label>
+        <button id="save-max" type="button" class="approve">저장</button>
+      </div>
+      <p class="muted">사용 신청으로 승인할 수 있는 인원입니다 (허용 목록·관리자 제외). 현재 승인 <strong id="approved-count">0</strong>명.
+        다 차면 승인 버튼이 막히고, 신청은 대기로 받습니다. 줄여도 이미 승인된 사람은 그대로입니다.</p>
+      <div class="field">
+        <span>날씨 기본 지역</span>
+        <select id="region"></select>
+        <button id="save-region" type="button" class="approve">저장</button>
+      </div>
+      <p class="muted">날씨를 물을 때 지역을 말하지 않으면 이 지역의 기상청 자료로 답합니다.
+        기상청에는 지역 좌표만 보내고 질문 내용은 보내지 않습니다. 상태: <strong id="weather-state"></strong></p>
+      <p id="settings-msg" class="msg" hidden></p>
+    </div>
+    <p class="muted">허용 목록(<code>EVO_ALLOWED_EMAILS</code>)에 있는 계정은 신청 없이 로그인하므로 여기에 나오지 않습니다.
+      승인을 취소하면 그 계정은 바로 로그아웃됩니다.</p>
+    <h2>승인 대기 <span id="pending-count" class="muted"></span></h2>
+    <div id="pending"></div>
+    <h2>처리됨</h2>
+    <div id="decided"></div>
+  </section>
+</main>
+
+<template id="item-tpl">
+  <div class="item">
+    <div class="top"><span class="email"></span><span class="badge"></span></div>
+    <p class="note"></p>
+    <div class="meta"></div>
+    <div class="actions"></div>
+  </div>
+</template>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const LABEL = { pending: "승인 대기", approved: "승인됨", rejected: "거절됨" };
+
+function fmt(t) {
+  return t ? new Date(t * 1000).toLocaleString("ko-KR", { dateStyle: "short", timeStyle: "short" }) : "";
+}
+
+function showMsg(text) {
+  $("msg").textContent = text;
+  $("msg").hidden = !text;
+}
+
+function button(label, cls, onClick) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = label;
+  if (cls) b.className = cls;
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+// 신청자 이메일·메모는 사용자가 넣은 값이므로 textContent로만 넣는다.
+function renderItem(r) {
+  const el = $("item-tpl").content.firstElementChild.cloneNode(true);
+  el.querySelector(".email").textContent = r.email;
+  const badge = el.querySelector(".badge");
+  badge.textContent = LABEL[r.status] || r.status;
+  badge.className = "badge " + r.status;
+  const note = el.querySelector(".note");
+  note.textContent = r.note || "(메모 없음)";
+  if (!r.note) note.classList.add("empty");
+  el.querySelector(".meta").textContent =
+    "신청 " + fmt(r.created_at) + (r.decided_at ? " · 처리 " + fmt(r.decided_at) : "");
+  const actions = el.querySelector(".actions");
+  if (r.status !== "approved") {
+    actions.append(button("승인", "approve", () => decide(r.id, "approve", null)));
+  }
+  if (r.status === "pending") {
+    actions.append(button("거절", "reject", () => decide(r.id, "reject", null)));
+  } else if (r.status === "approved") {
+    actions.append(button("승인 취소", "reject", () =>
+      decide(r.id, "reject", "승인을 취소하면 이 계정은 바로 로그아웃되고 다시 로그인할 수 없습니다. 계속할까요?")));
+  }
+  return el;
+}
+
+async function decide(id, action, confirmText) {
+  if (confirmText && !confirm(confirmText)) return;
+  document.querySelectorAll(".actions button").forEach((b) => (b.disabled = true));
+  try {
+    const r = await fetch("/admin/requests/" + id + "/" + action, { method: "POST" });
+    if (!r.ok) {
+      const body = await r.json().catch(() => ({}));
+      showMsg(body.error || "처리하지 못했습니다 (" + r.status + ")");
+    }
+  } catch (_) {
+    showMsg("처리하지 못했습니다. 네트워크를 확인해 주세요.");
+  }
+  await loadAll();
+}
+
+async function load() {
+  try {
+    const r = await fetch("/admin/requests", { cache: "no-store" });
+    if (r.status === 401) { $("need-login").hidden = false; $("content").hidden = true; return; }
+    if (r.status === 403) {
+      $("content").hidden = true;
+      showMsg("관리자만 쓸 수 있습니다. 관리자 계정으로 다시 로그인해 주세요.");
+      $("need-login").hidden = false;
+      return;
+    }
+    if (!r.ok) throw new Error(r.status);
+    const { requests } = await r.json();
+    const pending = requests.filter((x) => x.status === "pending");
+    const decided = requests.filter((x) => x.status !== "pending");
+    $("pending").replaceChildren(...pending.map(renderItem));
+    $("decided").replaceChildren(...decided.map(renderItem));
+    if (!pending.length) $("pending").textContent = "대기 중인 신청이 없습니다.";
+    if (!decided.length) $("decided").textContent = "아직 없습니다.";
+    $("pending-count").textContent = pending.length ? "(" + pending.length + "건)" : "";
+    $("need-login").hidden = true;
+    $("content").hidden = false;
+  } catch (_) {
+    showMsg("목록을 불러오지 못했습니다. 잠시 뒤 다시 시도해 주세요.");
+  }
+}
+
+// ---------- 서버 설정 ----------
+
+function settingsMsg(text, ok) {
+  $("settings-msg").textContent = text;
+  $("settings-msg").className = "msg" + (ok ? " ok" : "");
+  $("settings-msg").hidden = !text;
+}
+
+function renderSettings(s) {
+  $("server-default").textContent = s.server_default_model;
+  $("approved-count").textContent = s.approved_users;
+  const unlimited = s.max_approved_users === null;
+  $("unlimited").checked = unlimited;
+  $("max").disabled = unlimited;
+  $("max").value = unlimited ? "" : s.max_approved_users;
+  $("model").dataset.current = s.model;
+  if ($("model").options.length) $("model").value = s.model;
+  const w = s.weather;
+  const reg = $("region");
+  if (reg.options.length !== w.regions.length) {
+    reg.replaceChildren(...w.regions.map(name => {
+      const o = document.createElement("option");
+      o.value = o.textContent = name;
+      return o;
+    }));
+  }
+  reg.value = w.region;
+  $("weather-state").textContent = w.enabled ? "켜짐" : "꺼짐 (서버에 KMA_SERVICE_KEY 설정 필요)";
+}
+
+async function loadSettings() {
+  const [sr, mr] = await Promise.all([
+    fetch("/admin/settings", { cache: "no-store" }),
+    fetch("/models", { cache: "no-store" }),
+  ]);
+  if (!sr.ok) throw new Error(sr.status);
+  const s = await sr.json();
+  const sel = $("model");
+  sel.replaceChildren();
+  const m = mr.ok ? await mr.json() : { available: false, models: [{ name: s.model, installed: true }] };
+  for (const x of m.models) {
+    const o = document.createElement("option");
+    o.value = x.name;
+    o.textContent = x.name + (x.name === s.server_default_model ? " (서버 기본)" : "") + (x.installed ? "" : " — 설치 안 됨");
+    o.disabled = !x.installed;
+    sel.append(o);
+  }
+  if (!m.available) settingsMsg("Ollama 모델 목록을 확인할 수 없어 지금 모델만 보입니다.", false);
+  renderSettings(s);
+}
+
+async function saveSettings(body, okText) {
+  $("save-model").disabled = $("save-max").disabled = $("save-region").disabled = true;
+  try {
+    const r = await fetch("/admin/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const res = await r.json().catch(() => ({}));
+    if (!r.ok) { settingsMsg(res.error || "저장하지 못했습니다 (" + r.status + ")", false); return; }
+    renderSettings(res);
+    settingsMsg(okText, true);
+  } catch (_) {
+    settingsMsg("저장하지 못했습니다. 네트워크를 확인해 주세요.", false);
+  } finally {
+    $("save-model").disabled = $("save-max").disabled = $("save-region").disabled = false;
+  }
+}
+
+$("save-model").addEventListener("click", () => {
+  const m = $("model").value;
+  if (m === $("model").dataset.current) { settingsMsg("이미 쓰고 있는 모델입니다.", true); return; }
+  if (!confirm(m + " 모델로 바꿀까요? 모든 사용자에게 바로 적용됩니다.")) return;
+  saveSettings({ model: m }, "모델을 바꿨습니다. 새 모델을 GPU에 올리는 중입니다.");
+});
+
+$("unlimited").addEventListener("change", (e) => {
+  $("max").disabled = e.target.checked;
+  if (!e.target.checked && $("max").value === "") $("max").value = $("approved-count").textContent;
+});
+
+$("save-region").addEventListener("click", () => {
+  const r = $("region").value;
+  saveSettings({ weather_region: r }, "날씨 기본 지역을 " + r + "(으)로 저장했습니다.");
+});
+
+$("save-max").addEventListener("click", () => {
+  if ($("unlimited").checked) { saveSettings({ max_approved_users: null }, "최대 인원 제한을 없앴습니다."); return; }
+  const n = Number($("max").value);
+  if ($("max").value === "" || !Number.isInteger(n) || n < 0) { settingsMsg("0 이상의 정수를 입력해 주세요.", false); return; }
+  saveSettings({ max_approved_users: n }, "최대 승인 인원을 " + n + "명으로 저장했습니다.");
+});
+
+async function loadAll() {
+  await load();
+  if (!$("content").hidden) {
+    try { await loadSettings(); } catch (_) { settingsMsg("설정을 불러오지 못했습니다.", false); }
+  }
+}
+
+$("refresh").addEventListener("click", () => { showMsg(""); settingsMsg(""); loadAll(); });
+loadAll();
+</script>
+</body>
+</html>

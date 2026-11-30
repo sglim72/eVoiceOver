@@ -1,0 +1,26 @@
+# eVoiceOver HTTPS 리버스 프록시 (Caddy)
+# deploy/install.sh가 __DOMAIN__을 실제 도메인으로 바꿔 /etc/caddy/Caddyfile에 설치한다.
+#
+# - 인증서: Let's Encrypt에서 자동 발급·갱신 (공유기에서 80·443을 이 PC로 포워딩해야 함)
+# - WebSocket(/ws)과 SSE는 reverse_proxy가 그대로 전달한다
+# - eVoiceOver는 127.0.0.1:8080에만 열려 있어, 외부에서는 이 프록시로만 들어온다
+
+__DOMAIN__ {
+	reverse_proxy 127.0.0.1:8080
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# 요청 본문 상한 (채팅 메시지는 2000자, WebSocket 메시지는 서버가 16 KB로 제한)
+	request_body {
+		max_size 64KB
+	}
+
+	# 접속 기록은 journal로 (URL만 남고 대화 내용은 남지 않음)
+	log
+}

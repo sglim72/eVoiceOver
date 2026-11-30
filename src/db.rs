@@ -56,6 +56,45 @@ pub struct UserSettings {
     pub speed: Option<f32>,
 }
 
+/// 사용 신청 상태
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+impl AccessStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    fn parse(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "approved" => Ok(Self::Approved),
+            "rejected" => Ok(Self::Rejected),
+            other => anyhow::bail!("알 수 없는 신청 상태: {other}"),
+        }
+    }
+}
+
+/// 사용 신청 한 건 (관리 화면용). 이메일은 개인정보이므로 `Debug`로 로그에 찍지 않는다.
+#[derive(Clone, PartialEq, Serialize)]
+pub struct AccessRequest {
+    pub id: i64,
+    pub email: String,
+    pub note: String,
+    pub status: AccessStatus,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
+}
+
 pub struct Db {
     pool: SqlitePool,
 }
@@ -119,16 +158,27 @@ impl Db {
 
     /// 로그인 세션을 만들고 쿠키에 넣을 토큰 원문을 돌려준다. DB에는 해시만 저장한다.
     pub async fn create_session(&self, user_id: UserId, ttl: Duration) -> anyhow::Result<String> {
+        self.create_session_as(user_id, ttl, false).await
+    }
+
+    /// `is_admin`: 관리자(`EVO_ADMIN_EMAILS`) 로그인으로 만든 세션인지.
+    pub async fn create_session_as(
+        &self,
+        user_id: UserId,
+        ttl: Duration,
+        is_admin: bool,
+    ) -> anyhow::Result<String> {
         let token = random_token()?;
         let now = now_secs();
         sqlx::query(
-            "INSERT INTO auth_sessions (token_hash, user_id, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO auth_sessions (token_hash, user_id, created_at, expires_at, is_admin)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(hash_token(&token))
         .bind(user_id)
         .bind(now)
         .bind(now + ttl.as_secs() as i64)
+        .bind(is_admin)
         .execute(&self.pool)
         .await?;
         Ok(token)
@@ -136,13 +186,175 @@ impl Db {
 
     /// 유효한(만료되지 않은) 세션 토큰이면 사용자 ID를 돌려준다.
     pub async fn session_user(&self, token: &str) -> anyhow::Result<Option<UserId>> {
-        Ok(sqlx::query_scalar(
-            "SELECT user_id FROM auth_sessions WHERE token_hash = ?1 AND expires_at > ?2",
+        Ok(self.session(token).await?.map(|(id, _)| id))
+    }
+
+    /// 유효한 세션이면 (사용자 ID, 관리자 세션 여부).
+    pub async fn session(&self, token: &str) -> anyhow::Result<Option<(UserId, bool)>> {
+        Ok(sqlx::query_as(
+            "SELECT user_id, is_admin FROM auth_sessions WHERE token_hash = ?1 AND expires_at > ?2",
         )
         .bind(hash_token(token))
         .bind(now_secs())
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    // ---------- 사용 신청 ----------
+
+    /// 이 Google 계정의 신청 상태. 신청한 적이 없으면 None.
+    pub async fn access_status(&self, google_sub: &str) -> anyhow::Result<Option<AccessStatus>> {
+        let s: Option<String> =
+            sqlx::query_scalar("SELECT status FROM access_requests WHERE google_sub = ?1")
+                .bind(google_sub)
+                .fetch_optional(&self.pool)
+                .await?;
+        s.map(|s| AccessStatus::parse(&s)).transpose()
+    }
+
+    /// 이 Google 계정의 신청 메모. 신청한 적이 없으면 None.
+    pub async fn access_note(&self, google_sub: &str) -> anyhow::Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT note FROM access_requests WHERE google_sub = ?1")
+                .bind(google_sub)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// 사용 신청. 처음이면 대기(pending)로 만들고, 대기 중이면 이메일·메모를 고친다.
+    /// 이미 승인·거절된 신청은 바꾸지 않는다. 처리 후 상태를 돌려준다.
+    pub async fn submit_access_request(
+        &self,
+        google_sub: &str,
+        email: &str,
+        note: &str,
+    ) -> anyhow::Result<AccessStatus> {
+        sqlx::query(
+            "INSERT INTO access_requests (google_sub, email, note, status, created_at)
+             VALUES (?1, ?2, ?3, 'pending', ?4)
+             ON CONFLICT(google_sub) DO UPDATE SET email = excluded.email, note = excluded.note,
+               created_at = excluded.created_at
+             WHERE access_requests.status = 'pending'",
+        )
+        .bind(google_sub)
+        .bind(email)
+        .bind(note)
+        .bind(now_secs())
+        .execute(&self.pool)
+        .await?;
+        self.access_status(google_sub)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("신청 저장 후 조회 실패"))
+    }
+
+    /// 대기 중인 신청 수
+    pub async fn pending_access_requests(&self) -> anyhow::Result<i64> {
+        self.count_access_requests(AccessStatus::Pending).await
+    }
+
+    /// 상태별 신청 수
+    pub async fn count_access_requests(&self, status: AccessStatus) -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT COUNT(*) FROM access_requests WHERE status = ?1")
+                .bind(status.as_str())
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// 신청 한 건의 상태 (관리 화면에서 처리할 때)
+    pub async fn access_request_status(&self, id: i64) -> anyhow::Result<Option<AccessStatus>> {
+        let s: Option<String> =
+            sqlx::query_scalar("SELECT status FROM access_requests WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        s.map(|s| AccessStatus::parse(&s)).transpose()
+    }
+
+    // ---------- 관리자 설정 (app_settings) ----------
+
+    pub async fn app_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?1")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// 값을 저장한다. None이면 그 설정을 없앤다 (기본값으로 되돌림).
+    pub async fn set_app_setting(&self, key: &str, value: Option<&str>) -> anyhow::Result<()> {
+        match value {
+            Some(v) => {
+                sqlx::query(
+                    "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                )
+                .bind(key)
+                .bind(v)
+                .bind(now_secs())
+                .execute(&self.pool)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM app_settings WHERE key = ?1")
+                    .bind(key)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 관리 화면용 전체 신청 목록 (대기 중인 것 먼저, 그다음 최근 것부터).
+    pub async fn list_access_requests(&self) -> anyhow::Result<Vec<AccessRequest>> {
+        let rows: Vec<(i64, String, String, String, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT id, email, note, status, created_at, decided_at FROM access_requests
+             ORDER BY status = 'pending' DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, email, note, status, created_at, decided_at)| {
+                Ok(AccessRequest {
+                    id,
+                    email,
+                    note,
+                    status: AccessStatus::parse(&status)?,
+                    created_at,
+                    decided_at,
+                })
+            })
+            .collect()
+    }
+
+    /// 신청을 승인하거나 거절한다. 거절(승인 취소 포함)이면 그 계정의 로그인 세션을 모두 지운다.
+    /// 해당 신청이 없으면 false.
+    pub async fn decide_access_request(&self, id: i64, approve: bool) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let sub: Option<String> = sqlx::query_scalar(
+            "UPDATE access_requests SET status = ?2, decided_at = ?3 WHERE id = ?1 RETURNING google_sub",
+        )
+        .bind(id)
+        .bind(if approve { "approved" } else { "rejected" })
+        .bind(now_secs())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(sub) = sub else {
+            return Ok(false);
+        };
+        if !approve {
+            sqlx::query(
+                "DELETE FROM auth_sessions WHERE user_id IN (SELECT id FROM users WHERE google_sub = ?1)",
+            )
+            .bind(&sub)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn delete_session(&self, token: &str) -> anyhow::Result<()> {
@@ -185,6 +397,14 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// 모든 로그인 세션 삭제 (관리자용 `revoke-sessions`). 지운 개수를 돌려준다.
+    pub async fn delete_all_sessions(&self) -> anyhow::Result<u64> {
+        Ok(sqlx::query("DELETE FROM auth_sessions")
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
     }
 
     pub async fn delete_expired_sessions(&self) -> anyhow::Result<u64> {
